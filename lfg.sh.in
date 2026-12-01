@@ -3,7 +3,8 @@
 # or, from anywhere:   curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/lfg/main/lfg.sh | bash
 #
 # What it does: puts lfg on this Mac (the program goes in ~/.local/share/lfg, the command in a folder already on
-# your PATH). lfg keeps the Mac awake with the lid shut for a few hours, then puts sleep and the screen lock back.
+# your PATH), then opens a short welcome that offers to switch it on. lfg keeps the Mac awake with the lid shut
+# for a few hours, then puts sleep and the screen lock back. It updates itself about once a day, like Claude Code.
 # Nothing is downloaded: the program is inside this file. Installing changes no Mac settings; lfg itself does,
 # only when you run it and type your password.
 # Remove it all again with:   lfg uninstall
@@ -47,6 +48,11 @@ chmod 755 "${SHARE}/lfg.new"
 "${SHARE}/lfg.new" --version >/dev/null 2>&1 </dev/null \
   || { rm -f "${SHARE}/lfg.new"; fail "lfg didn't start with ${PY}; nothing was changed"; }
 mv -f "${SHARE}/lfg.new" "${SHARE}/lfg"
+# lfg updating itself in the background: the program only. It may run with an agent's or a script's PATH, so the
+# command's link and the shell's settings, set up by the person, are never touched from here.
+if [ -n "${LFG_PROGRAM_ONLY:-}" ]; then
+  exit 0
+fi
 
 # A folder already on PATH, so lfg works in this terminal straight away.
 BIN=""
@@ -85,8 +91,15 @@ for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.z
   fi
 done
 
-if [ -z "${LFG_QUIET:-}" ]; then  # not on an update
-  "${SHARE}/lfg" installed </dev/null || true
+# The welcome and the offer to switch it on (not on an update). Only when someone is watching: output to a
+# terminal, and a terminal to read keys from, never this script's input. Another installer that runs this one
+# with its output in a log (Alfred's does) gets plain lines instead, never a screen drawn over its own.
+if [ -z "${LFG_QUIET:-}" ]; then
+  if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
+    "${SHARE}/lfg" setup </dev/tty || stty sane </dev/tty 2>/dev/null || true
+  else
+    "${SHARE}/lfg" setup </dev/null || true
+  fi
 fi
 if [ -n "$BLOCKED" ]; then
   note "To use lfg anyway, run it by its full path: ${SHARE}/lfg"

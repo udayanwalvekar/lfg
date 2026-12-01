@@ -22,7 +22,8 @@ run() {  # run a command in that home, with no terminal
   local h="$1"; shift
   case "$h" in "$ROOT"/*) ;; *) echo "refusing: $h is not a test home" >&2; exit 99 ;; esac
   limit 60 env -i HOME="$h" PATH="${EXTRA_PATH:-}$h/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin" \
-    ${LFG_QUIET:+LFG_QUIET=1} "$@" </dev/null 2>&1
+    ${LFG_QUIET:+LFG_QUIET=1} ${LFG_PROGRAM_ONLY:+LFG_PROGRAM_ONLY=1} LFG_SELF_UPDATE="${SELF_UPDATE:-0}" \
+    "$@" </dev/null 2>&1
 }
 
 echo "lfg.sh, in throwaway homes:"
@@ -99,5 +100,46 @@ mkdir -p "$H/.lfg" && echo x > "$H/.lfg/log"
 out="$(run "$H" lfg uninstall)" || true
 [ ! -e "$H/.local/share/lfg" ] && [ ! -L "$H/.local/bin/lfg" ] && [ ! -e "$H/.lfg" ] && grep -q "removed" <<<"$out" \
   && ok "lfg uninstall removes the program, the command and ~/.lfg" || bad "uninstall: $out"
+
+H="$(fresh bg)"
+out="$(limit 60 env -i HOME="$H" PATH="/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh LFG_QUIET=1 LFG_PROGRAM_ONLY=1 \
+  bash "$PWD/lfg.sh" </dev/null 2>&1)" || true
+[ -x "$H/.local/share/lfg/lfg" ] && [ ! -L "$H/.local/bin/lfg" ] && [ ! -e "$H/.zshrc" ] && [ -z "$out" ] \
+  && ok "an update in the background replaces the program only: no link, no .zshrc, nothing said" \
+  || bad "program only: $out"
+
+# lfg updating itself for real: an installed copy that thinks it is older, pointed at this build.
+H="$(fresh self)"
+run "$H" bash "$PWD/lfg.sh" >/dev/null || true
+P="$H/.local/share/lfg/lfg"
+NEW="$(sed -n "s/^VERSION = '\(.*\)'$/\1/p" lfg)"
+sed -i '' -e "s/^VERSION = '.*'$/VERSION = '1.0.9'/" -e "s|^LATEST = .*|LATEST = 'file://$PWD/lfg.sh'|" "$P"
+before="$(ls -l "$H/.local/bin/lfg")"
+out1="$(SELF_UPDATE=1 run "$H" lfg status)" || true
+for _ in $(seq 1 100); do grep -q "^VERSION = '$NEW'$" "$P" && break; sleep 0.2; done
+grep -q "^VERSION = '$NEW'$" "$P" && ok "lfg status looked for a newer lfg in the background and installed it (1.0.9 → $NEW)" \
+  || bad "no background update: $out1 / $(cat "$H/.lfg/update.log" 2>/dev/null)"
+grep -q "updated itself" <<<"$out1" && bad "the note came before the update: $out1" || ok "...nothing said while it ran"
+out2="$(SELF_UPDATE=1 run "$H" lfg status)" || true
+grep -q "lfg updated itself.*1.0.9 → $NEW" <<<"$out2" && ok "...the next use says so once" || bad "no note: $out2"
+out3="$(SELF_UPDATE=1 run "$H" lfg status)" || true
+grep -q "updated itself" <<<"$out3" && bad "the note came twice: $out3" || ok "...and the one after says nothing"
+[ "$(ls -l "$H/.local/bin/lfg")" = "$before" ] && [ ! -e "$H/.zshrc" ] && ok "...link and shell settings untouched" \
+  || bad "the background update touched the link or .zshrc"
+[ ! -e "$H/.lfg/update-lock" ] && ok "...no lock left behind" || bad "update lock left behind"
+
+# Old code runs updates: lfg 1.0.0, the first version people installed, must take this one.
+if OLD="$(git show 4b4ff96:lfg.sh 2>/dev/null)" && [ -n "$OLD" ]; then
+  H="$(fresh old)"
+  printf '%s\n' "$OLD" > "$ROOT/old.sh"
+  run "$H" bash "$ROOT/old.sh" >/dev/null || true
+  sed -i '' -e "s|^LATEST = .*|LATEST = 'file://$PWD/lfg.sh'|" "$H/.local/share/lfg/lfg"
+  out="$(run "$H" lfg update)" || true
+  v="$(run "$H" lfg --version)" || true
+  grep -q "updated 1.0.0 → $NEW" <<<"$out" && [ "$v" = "lfg $NEW" ] && ok "lfg 1.0.0's own lfg update takes this version" \
+    || bad "1.0.0 -> $NEW: $out / $v"
+else
+  echo "  skip  1.0.0 -> this (no git history here)"
+fi
 
 exit "$FAILED"
