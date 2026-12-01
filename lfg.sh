@@ -19,9 +19,10 @@ note() { printf '%s\n' "$*"; }
 
 # Python 3.9 or newer, without setting off the "install developer tools" pop-up (/usr/bin/python3 is only a
 # stand-in until those tools are installed). Fixed places first: a python3 early on PATH is often a pyenv or asdf
-# shim (a small script) or a virtualenv that may be deleted later.
+# shim (a small script) or a virtualenv that may be deleted later. An update says which Python runs lfg now
+# (LFG_PYTHON): that one first, so an update never moves lfg to another Python by itself.
 PY=""
-for c in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 python3; do
+for c in ${LFG_PYTHON:+"$LFG_PYTHON"} /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 python3; do
   p="$(command -v "$c" 2>/dev/null || true)"
   [ -n "$p" ] || continue
   if [ "$p" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then continue; fi
@@ -37,6 +38,11 @@ done
 [ -n "$PY" ] || fail "lfg needs Python 3.9 or newer. Get it with: xcode-select --install   (then run this again)"
 
 mkdir -p "$SHARE"
+# A new file of its own (two installs at once, say an update and Alfred's setup, never share one). No EXIT trap
+# to clean it up: macOS's bash 3.2 then exits 0 on the syntax error a cut-short file ends in, and that error is
+# what stops a broken download. A copy left by a cut-short file is cleared by the next install, after an hour.
+find "$SHARE" -maxdepth 1 -name '.lfg.new.*' -mmin +60 -exec rm -f {} + 2>/dev/null || true
+NEW="$(mktemp "${SHARE}/.lfg.new.XXXXXX")"
 { printf '#!%s -I\n' "$PY"  # the Python found above, by its path
   cat <<'LFG_PROGRAM_END'
 """lfg: keep the Mac awake with the lid shut (and the screen unlocked) for a few
@@ -49,7 +55,8 @@ hours, then put sleep and the screen lock back.
   lfg +2         add 2 hours to the current end
   lfg 0 | off    off now: sleep and the screen lock come back
   lfg status     say whether it is on; changes nothing
-  lfg update     get the newest lfg now (it also updates itself, once a day)
+  lfg update     get the newest lfg now (it also updates itself, once a day;
+                 lfg update off stops that, lfg update on starts it again)
   lfg uninstall  remove lfg from this Mac
 
 Your Mac password is asked once, only to start or to stop. Extending needs no password, so an agent can
@@ -780,7 +787,7 @@ class Ask:
 
     def cols(self):
         try:
-            return os.get_terminal_size(self.fd).columns
+            return os.get_terminal_size(self.fd).columns or 80  # 0 = a terminal with no size set (a script's)
         except OSError:
             return 80
 
@@ -818,6 +825,8 @@ class Ask:
                 self.put(('\x1b[%dA' % n if n else '') + '\r\x1b[J'
                          + ''.join(paint(l, self.cols()) + '\r\n' for l in lines))
                 n = len(lines)
+                if not select.select([self.fd], [], [], IDLE)[0]:  # nobody there (a script on a terminal): skip
+                    break
                 now['at'], act = press(len(options), now['at'], self.key())
                 if act:
                     got = now['at'] if act == 'go' else None
@@ -830,6 +839,17 @@ class Ask:
         self.say([[('  ✓ ' if got is not None else '  · ', teal if got is not None else dim), (question, dim),
                    ('  ' + options[got][0] if got is not None else '  skipped', '')]])
         return got
+
+
+IDLE = 60  # seconds a question waits for a key before it counts as skipped
+
+
+def offer(now):
+    """The welcome's question: (question, options)."""
+    end = now + DEFAULT_HOURS * 3600
+    return ('Keep this Mac awake now?',
+            [('Switch it on for %d hours' % DEFAULT_HOURS, 'until %s · asks your password' % clock(end, now)),
+             ('Not now', 'type lfg any time')])
 
 
 def welcome(cols):
@@ -876,6 +896,17 @@ def setup(args):
         print('Switching it on asks for your Mac password, so type lfg in Terminal.')
         return 0
     teal, dim, amber = colour(TEAL), '2', colour(AMBER)
+    try:
+        return welcomed(q, teal, dim, amber)
+    except KeyboardInterrupt:  # before the question (reading the Mac) or at the password: nothing changed
+        print()
+        say('·', 'Stopped', 'nothing changed', style=dim)
+        return 0
+    finally:
+        q.close()
+
+
+def welcomed(q, teal, dim, amber):
     go = None
     try:
         q.say(welcome(q.cols()))
@@ -890,22 +921,17 @@ def setup(args):
                          ('  · lfg off puts it back', dim)])
         if s['kind'] != 'on' and s['lock_left_off']:
             rows.append([('  ! ', amber), ('The screen lock is still off', ''), ('  · lfg off turns it back on', dim)])
+        unreachable = bool(os.environ.get('LFG_UNREACHABLE'))
+        if unreachable:  # another lfg or an alias wins: never switch on one that lfg off wouldn't reach
+            rows.append([('  ! ', amber), ('Typing lfg reaches something else here', ''), ('  · see below', dim)])
         q.say(rows + [[]])
-        if s['kind'] == 'off' and not s['lock_left_off']:
-            end = s['now'] + DEFAULT_HOURS * 3600
-            go = q.choose('Keep this Mac awake now?',
-                          [('Switch it on for %d hours' % DEFAULT_HOURS,
-                            'until %s · asks your Mac password' % clock(end, s['now'])),
-                           ('Not now', 'type lfg any time')])
+        if s['kind'] == 'off' and not s['lock_left_off'] and not unreachable:
+            go = q.choose(*offer(s['now']))
     finally:
         q.close()
     if go == 0:
         print()
-        try:
-            locked(lambda: act('start', DEFAULT_HOURS, status()))
-        except KeyboardInterrupt:  # at the password: nothing changed
-            print()
-            say('·', 'Stopped', 'nothing changed', style=dim)
+        locked(lambda: act('start', DEFAULT_HOURS, status()))
     for row in [[], [('  ✦ ', teal), ('lfg', teal + ';1'), ('  v%s is ready' % VERSION, dim)], []] + how_to():
         line(row)
     return 0
@@ -970,7 +996,8 @@ def self_update():
         open(here('update-checked'), 'w').close()  # first, so uses in the same minute don't all check
         with open(here('update.log'), 'a') as out:
             subprocess.Popen([sys.executable, '-I', os.path.realpath(__file__), 'update', '--auto'],
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True)
+                             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True,
+                             cwd='/')  # never holds the folder it was started in (an external disk)
     except OSError:
         pass
 
@@ -995,7 +1022,7 @@ def update(args):
     if args[:1] == ['off']:
         os.makedirs(STATE, mode=0o700, exist_ok=True)
         open(here('self-update-off'), 'w').close()
-        say('✓', 'lfg no longer updates itself', 'lfg update gets the newest · lfg update on undoes this')
+        say('✓', 'lfg no longer updates itself', 'lfg update on undoes this')
         return 0
     if args[:1] == ['on']:
         try:
@@ -1045,7 +1072,7 @@ def install_newest(args, quiet):
         return 0
     if quiet and not os.path.exists(os.path.join(SHARE, 'lfg')):  # removed meanwhile: never put it back
         return stop('lfg is no longer installed. Nothing changed.')
-    env = dict(os.environ, LFG_QUIET='1')
+    env = dict(os.environ, LFG_QUIET='1', LFG_PYTHON=sys.executable)  # keep the Python lfg runs on now
     if quiet:
         env['LFG_PROGRAM_ONLY'] = '1'
     fd, path = tempfile.mkstemp(suffix='.sh')
@@ -1177,13 +1204,12 @@ def grow(end):
 if __name__ == '__main__':
     sys.exit(main())
 LFG_PROGRAM_END
-} > "${SHARE}/lfg.new"
-"$PY" -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "${SHARE}/lfg.new" 2>/dev/null \
-  || { rm -f "${SHARE}/lfg.new"; fail "this file is damaged (cut short?); get a fresh copy of lfg.sh"; }
-chmod 755 "${SHARE}/lfg.new"
-"${SHARE}/lfg.new" --version >/dev/null 2>&1 </dev/null \
-  || { rm -f "${SHARE}/lfg.new"; fail "lfg didn't start with ${PY}; nothing was changed"; }
-mv -f "${SHARE}/lfg.new" "${SHARE}/lfg"
+} > "$NEW"
+"$PY" -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$NEW" 2>/dev/null \
+  || { rm -f "$NEW"; fail "this file is damaged (cut short?); get a fresh copy of lfg.sh"; }
+chmod 755 "$NEW"
+"$NEW" --version >/dev/null 2>&1 </dev/null || { rm -f "$NEW"; fail "lfg didn't start with ${PY}; nothing was changed"; }
+mv -f "$NEW" "${SHARE}/lfg"
 # lfg updating itself in the background: the program only. It may run with an agent's or a script's PATH, so the
 # command's link and the shell's settings, set up by the person, are never touched from here.
 if [ -n "${LFG_PROGRAM_ONLY:-}" ]; then
@@ -1211,10 +1237,13 @@ if [ -z "$BIN" ]; then  # none: ~/.local/bin, and a PATH line for it unless thei
   NEW_TAB=1
 fi
 
+# What would stop typing lfg from reaching this one, said after the welcome (so it isn't scrolled away) and told
+# to the welcome, which then doesn't offer to switch on an lfg that lfg off wouldn't reach.
 BLOCKED=""
+LATER=""
 t="${BIN}/lfg"
 if { [ -e "$t" ] || [ -L "$t" ]; } && { [ ! -L "$t" ] || [ "$(readlink "$t")" != "${SHARE}/lfg" ]; }; then
-  note "lfg install: ${t} is another program, so it was left alone: typing lfg won't reach this one."
+  LATER="lfg install: ${t} is another program, so it was left alone: typing lfg won't reach this one."
   BLOCKED=1
 else
   ln -sfn "${SHARE}/lfg" "$t"
@@ -1223,7 +1252,8 @@ fi
 # Their own alias or function called lfg would win over the program.
 for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.zprofile"; do
   if grep -Eqs '^[[:space:]]*(alias([[:space:]]+-[a-zA-Z]+)*[[:space:]]+lfg=|function[[:space:]]+lfg([[:space:]({]|$)|lfg[[:space:]]*\(\))' "$rc"; then
-    note "lfg install: ${rc/#$HOME/~} has its own lfg alias or function, which wins over this one. Remove it to use this lfg."
+    LATER="${LATER:+${LATER}
+}lfg install: ${rc/#$HOME/~} has its own lfg alias or function, which wins over this one. Remove it to use this lfg."
   fi
 done
 
@@ -1232,10 +1262,13 @@ done
 # with its output in a log (Alfred's does) gets plain lines instead, never a screen drawn over its own.
 if [ -z "${LFG_QUIET:-}" ]; then
   if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
-    "${SHARE}/lfg" setup </dev/tty || stty sane </dev/tty 2>/dev/null || true
+    LFG_UNREACHABLE="${LATER:+1}" "${SHARE}/lfg" setup </dev/tty || stty sane </dev/tty 2>/dev/null || true
   else
-    "${SHARE}/lfg" setup </dev/null || true
+    LFG_UNREACHABLE="${LATER:+1}" "${SHARE}/lfg" setup </dev/null || true
   fi
+fi
+if [ -n "$LATER" ]; then
+  note "$LATER"
 fi
 if [ -n "$BLOCKED" ]; then
   note "To use lfg anyway, run it by its full path: ${SHARE}/lfg"

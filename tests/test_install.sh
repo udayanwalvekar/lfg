@@ -107,6 +107,15 @@ out="$(limit 60 env -i HOME="$H" PATH="/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin
 [ -x "$H/.local/share/lfg/lfg" ] && [ ! -L "$H/.local/bin/lfg" ] && [ ! -e "$H/.zshrc" ] && [ -z "$out" ] \
   && ok "an update in the background replaces the program only: no link, no .zshrc, nothing said" \
   || bad "program only: $out"
+if [ -x /opt/homebrew/bin/python3 ] && /usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+  out="$(limit 60 env -i HOME="$H" PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" LFG_QUIET=1 LFG_PROGRAM_ONLY=1 \
+    LFG_PYTHON=/usr/bin/python3 bash "$PWD/lfg.sh" </dev/null 2>&1)" || true
+  [ "$(head -n 1 "$H/.local/share/lfg/lfg")" = "#!/usr/bin/python3 -I" ] \
+    && ok "...and keeps the Python lfg runs on, though Homebrew's comes first on PATH" \
+    || bad "update moved lfg to $(head -n 1 "$H/.local/share/lfg/lfg"): $out"
+else
+  echo "  skip  keeps the Python (needs Homebrew's python3 and Apple's)"
+fi
 
 # lfg updating itself for real: an installed copy that thinks it is older, pointed at this build.
 H="$(fresh self)"

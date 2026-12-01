@@ -2,7 +2,7 @@
 """lfg tests. Everything that would touch the Mac (sudo, pmset, sysadminctl, caffeinate, osascript, ps, kill)
 (and id) is a stand-in script in a throwaway folder that only writes to a log. The tests refuse to run if any of them
 resolves to the real program. Run: python3 -I tests/test_lfg.py"""
-import io, os, pwd, re, shutil, signal, subprocess, sys, tempfile, time, unittest, warnings
+import io, os, pwd, re, select, shutil, signal, subprocess, sys, tempfile, termios, time, unittest, warnings
 warnings.simplefilter('ignore', ResourceWarning)  # the background loops are meant to outlive lfg
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
@@ -647,6 +647,7 @@ class SelfUpdate(Sandbox):
         self.installed()
         self.assertEqual(self.use('update', 'off'), 0)
         self.assertIn('no longer updates itself', self.out)
+        self.assertTrue(all(len(l) < 80 for l in self.out.splitlines()), self.out)
         self.use('status')
         self.assertEqual(self.spawned(wait=False), [])
         self.assertEqual(self.use('update', 'on'), 0)
@@ -836,6 +837,51 @@ class FirstRun(Sandbox):
         self.assertEqual(self.watched(1), 0)
         for l in self.said + self.out.splitlines() + [''.join(t for t, _ in r) for r in lfg.welcome(80)]:
             self.assertLess(len(l), 80, l)
+
+    def test_the_offer_fits_80_columns_late_at_night(self):
+        import datetime
+        night = datetime.datetime(2026, 12, 1, 22, 30).timestamp()  # ends 'tomorrow'
+        question, options = lfg.offer(night)
+        self.assertIn('tomorrow', options[0][1])
+        for label, sub in options:
+            self.assertLess(len('  ❯ 1. ' + label + '  · ' + sub), 80, label + sub)
+
+    def test_an_lfg_that_typing_wont_reach_is_never_offered(self):
+        with mock.patch.dict(os.environ, {'LFG_UNREACHABLE': '1'}):
+            self.assertEqual(self.watched(0), 0)
+        self.assertEqual(self.questions, [])
+        self.assertTrue(any('reaches something else' in l for l in self.said), self.said)
+        self.assertEqual(lfg.status()['kind'], 'off')
+        self.assertEqual([c for c in self.calls() if c.startswith('sudo')], [])
+
+    def test_ctrl_c_while_the_mac_is_read_stops_quietly(self):
+        with mock.patch.object(lfg, 'status', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.watched(0), 0)
+        self.assertIn('nothing changed', self.out)
+        self.assertEqual(self.calls(), [])
+
+    def test_nobody_answering_skips_the_question(self):
+        """A script driving a terminal (tmux, expect) must not hang the install at the question."""
+        import pty
+        main, sub = pty.openpty()  # no size set: as a script's terminal often is
+        # The terminal's side is another program, as a real terminal is (restoring the terminal waits until what
+        # was drawn has been read, and Python doesn't let a thread of this process read meanwhile).
+        screen = subprocess.Popen(['/bin/cat'], stdin=main, stdout=subprocess.PIPE)
+        os.close(main)
+        try:
+            q = lfg.Ask.__new__(lfg.Ask)
+            q.fd, q.old = sub, termios.tcgetattr(sub)
+            with mock.patch.object(lfg, 'IDLE', 0.3):
+                started = time.time()
+                got = q.choose(*lfg.offer(time.time()))
+            self.assertIsNone(got)
+            self.assertLess(time.time() - started, 5)
+            pending = getattr(termios, 'PENDIN', 0)  # set by the terminal driver itself, not by lfg
+            self.assertEqual(termios.tcgetattr(sub)[3] & ~pending, q.old[3] & ~pending)  # put back as it was
+        finally:
+            os.close(sub)
+        shown = screen.communicate(timeout=10)[0]
+        self.assertIn(b'skipped', shown)
 
 
 class Pieces(unittest.TestCase):
