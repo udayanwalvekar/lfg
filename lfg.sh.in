@@ -3,7 +3,8 @@
 # or, from anywhere:   curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/lfg/main/lfg.sh | bash
 #
 # What it does: puts lfg on this Mac (the program goes in ~/.local/share/lfg, the command in a folder already on
-# your PATH). lfg keeps the Mac awake with the lid shut for a few hours, then puts sleep and the screen lock back.
+# your PATH), then opens a short welcome that offers to switch it on. lfg keeps the Mac awake with the lid shut
+# for a few hours, then puts sleep and the screen lock back. It updates itself about once a day, like Claude Code.
 # Nothing is downloaded: the program is inside this file. Installing changes no Mac settings; lfg itself does,
 # only when you run it and type your password.
 # Remove it all again with:   lfg uninstall
@@ -18,9 +19,10 @@ note() { printf '%s\n' "$*"; }
 
 # Python 3.9 or newer, without setting off the "install developer tools" pop-up (/usr/bin/python3 is only a
 # stand-in until those tools are installed). Fixed places first: a python3 early on PATH is often a pyenv or asdf
-# shim (a small script) or a virtualenv that may be deleted later.
+# shim (a small script) or a virtualenv that may be deleted later. An update says which Python runs lfg now
+# (LFG_PYTHON): that one first, so an update never moves lfg to another Python by itself.
 PY=""
-for c in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 python3; do
+for c in ${LFG_PYTHON:+"$LFG_PYTHON"} /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 python3; do
   p="$(command -v "$c" 2>/dev/null || true)"
   [ -n "$p" ] || continue
   if [ "$p" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then continue; fi
@@ -36,17 +38,26 @@ done
 [ -n "$PY" ] || fail "lfg needs Python 3.9 or newer. Get it with: xcode-select --install   (then run this again)"
 
 mkdir -p "$SHARE"
+# A new file of its own (two installs at once, say an update and Alfred's setup, never share one). No EXIT trap
+# to clean it up: macOS's bash 3.2 then exits 0 on the syntax error a cut-short file ends in, and that error is
+# what stops a broken download. A copy left by a cut-short file is cleared by the next install, after an hour.
+find "$SHARE" -maxdepth 1 -name '.lfg.new.*' -mmin +60 -exec rm -f {} + 2>/dev/null || true
+NEW="$(mktemp "${SHARE}/.lfg.new.XXXXXX")"
 { printf '#!%s -I\n' "$PY"  # the Python found above, by its path
   cat <<'LFG_PROGRAM_END'
 @@PROGRAM@@
 LFG_PROGRAM_END
-} > "${SHARE}/lfg.new"
-"$PY" -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "${SHARE}/lfg.new" 2>/dev/null \
-  || { rm -f "${SHARE}/lfg.new"; fail "this file is damaged (cut short?); get a fresh copy of lfg.sh"; }
-chmod 755 "${SHARE}/lfg.new"
-"${SHARE}/lfg.new" --version >/dev/null 2>&1 </dev/null \
-  || { rm -f "${SHARE}/lfg.new"; fail "lfg didn't start with ${PY}; nothing was changed"; }
-mv -f "${SHARE}/lfg.new" "${SHARE}/lfg"
+} > "$NEW"
+"$PY" -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$NEW" 2>/dev/null \
+  || { rm -f "$NEW"; fail "this file is damaged (cut short?); get a fresh copy of lfg.sh"; }
+chmod 755 "$NEW"
+"$NEW" --version >/dev/null 2>&1 </dev/null || { rm -f "$NEW"; fail "lfg didn't start with ${PY}; nothing was changed"; }
+mv -f "$NEW" "${SHARE}/lfg"
+# lfg updating itself in the background: the program only. It may run with an agent's or a script's PATH, so the
+# command's link and the shell's settings, set up by the person, are never touched from here.
+if [ -n "${LFG_PROGRAM_ONLY:-}" ]; then
+  exit 0
+fi
 
 # A folder already on PATH, so lfg works in this terminal straight away.
 BIN=""
@@ -69,10 +80,13 @@ if [ -z "$BIN" ]; then  # none: ~/.local/bin, and a PATH line for it unless thei
   NEW_TAB=1
 fi
 
+# What would stop typing lfg from reaching this one, said after the welcome (so it isn't scrolled away) and told
+# to the welcome, which then doesn't offer to switch on an lfg that lfg off wouldn't reach.
 BLOCKED=""
+LATER=""
 t="${BIN}/lfg"
 if { [ -e "$t" ] || [ -L "$t" ]; } && { [ ! -L "$t" ] || [ "$(readlink "$t")" != "${SHARE}/lfg" ]; }; then
-  note "lfg install: ${t} is another program, so it was left alone: typing lfg won't reach this one."
+  LATER="lfg install: ${t} is another program, so it was left alone: typing lfg won't reach this one."
   BLOCKED=1
 else
   ln -sfn "${SHARE}/lfg" "$t"
@@ -81,12 +95,23 @@ fi
 # Their own alias or function called lfg would win over the program.
 for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.zprofile"; do
   if grep -Eqs '^[[:space:]]*(alias([[:space:]]+-[a-zA-Z]+)*[[:space:]]+lfg=|function[[:space:]]+lfg([[:space:]({]|$)|lfg[[:space:]]*\(\))' "$rc"; then
-    note "lfg install: ${rc/#$HOME/~} has its own lfg alias or function, which wins over this one. Remove it to use this lfg."
+    LATER="${LATER:+${LATER}
+}lfg install: ${rc/#$HOME/~} has its own lfg alias or function, which wins over this one. Remove it to use this lfg."
   fi
 done
 
-if [ -z "${LFG_QUIET:-}" ]; then  # not on an update
-  "${SHARE}/lfg" installed </dev/null || true
+# The welcome and the offer to switch it on (not on an update). Only when someone is watching: output to a
+# terminal, and a terminal to read keys from, never this script's input. Another installer that runs this one
+# with its output in a log (Alfred's does) gets plain lines instead, never a screen drawn over its own.
+if [ -z "${LFG_QUIET:-}" ]; then
+  if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
+    LFG_UNREACHABLE="${LATER:+1}" "${SHARE}/lfg" setup </dev/tty || stty sane </dev/tty 2>/dev/null || true
+  else
+    LFG_UNREACHABLE="${LATER:+1}" "${SHARE}/lfg" setup </dev/null || true
+  fi
+fi
+if [ -n "$LATER" ]; then
+  note "$LATER"
 fi
 if [ -n "$BLOCKED" ]; then
   note "To use lfg anyway, run it by its full path: ${SHARE}/lfg"

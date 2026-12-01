@@ -8,7 +8,7 @@ I wanted my laptop to stay awake with the lid shut while things kept running: a 
 curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/lfg/main/lfg.sh | bash
 ```
 
-That's the whole install. You can also download [`lfg.sh`](lfg.sh) and run `bash lfg.sh`.
+It opens with a short welcome and offers to switch lfg on right away. You can also download [`lfg.sh`](lfg.sh) and run `bash lfg.sh`.
 
 **Needs:** a Mac, an admin account on it (you type your Mac password to start and to stop), and Python 3.9 or newer (it comes with Apple's Command Line Tools: `xcode-select --install`).
 
@@ -56,8 +56,10 @@ Pick Custom and type the hours: the new end time shows as you type.
 | `lfg +2` | Adds 2 hours to the current end. No password while it's on. |
 | `lfg off` | Off now: sleep and your screen lock come back. Asks your password. |
 | `lfg status` | Says whether it is on and until when. Changes nothing. |
-| `lfg update` | Gets the newest lfg. A run that is on keeps going. |
+| `lfg update` | Gets the newest lfg right now. You rarely need it: lfg updates itself (see below). A run that is on keeps going. |
 | `lfg uninstall` | Removes lfg. If a run is on or left something off, it asks you to run `lfg off` first. |
+
+lfg updates itself, like Claude Code. About once a day, when you use it, it checks GitHub for a newer lfg in the background and installs it for next time. A run that is on keeps going. The next time you use lfg, it tells you once: `lfg updated itself · 1.1.0 → 1.1.1`. To turn this off, type `lfg update off` (`lfg update on` turns it back on).
 
 ## What it does
 

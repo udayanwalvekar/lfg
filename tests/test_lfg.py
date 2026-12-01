@@ -2,9 +2,9 @@
 """lfg tests. Everything that would touch the Mac (sudo, pmset, sysadminctl, caffeinate, osascript, ps, kill)
 (and id) is a stand-in script in a throwaway folder that only writes to a log. The tests refuse to run if any of them
 resolves to the real program. Run: python3 -I tests/test_lfg.py"""
-import io, os, pwd, re, shutil, signal, subprocess, sys, tempfile, time, unittest, warnings
+import io, os, pwd, re, select, shutil, signal, subprocess, sys, tempfile, termios, time, unittest, warnings
 warnings.simplefilter('ignore', ResourceWarning)  # the background loops are meant to outlive lfg
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
@@ -558,6 +558,330 @@ class Stuck(Sandbox):
         self.assertIn('nothing will turn it back on', self.out)
         self.assertEqual(self.lfg('1'), 0, self.out)
         self.assertEqual(lfg.status()['kind'], 'on')
+
+
+class TTY(io.StringIO):
+    """Output that says it is a terminal (what the installer's welcome is shown on)."""
+
+    def isatty(self):
+        return True
+
+
+class SelfUpdate(Sandbox):
+    """lfg updates itself like Claude Code (and ccd): once a day, in the background, the program only, a note on
+    the next use."""
+
+    def setUp(self):
+        super().setUp()
+        stub = self.d + '/bin/python-stub'  # stands in for Python when lfg starts its background check
+        with open(stub, 'w') as f:
+            f.write('#!/bin/bash\necho "spawned $*" >> "$LFG_TEST_DIR/calls.log"\n')
+        os.chmod(stub, 0o755)
+        self.py = mock.patch.object(lfg.sys, 'executable', stub)
+        self.py.start()
+
+    def tearDown(self):
+        self.py.stop()
+        super().tearDown()
+
+    def installed(self):
+        """This very file as the installed program (the only copy that updates itself)."""
+        os.makedirs(lfg.SHARE, exist_ok=True)
+        os.symlink(os.path.realpath(lfg.__file__), lfg.SHARE + '/lfg')
+
+    def spawned(self, wait=True):
+        stop = time.time() + (5 if wait else 0.5)
+        while time.time() < stop:
+            got = [c for c in self.calls() if c.startswith('spawned')]
+            if got and wait:
+                return got
+            time.sleep(0.05)
+        return [c for c in self.calls() if c.startswith('spawned')]
+
+    def use(self, *args):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = self.lfg(*args)
+        self.err = err.getvalue()
+        return rc
+
+    def fake_sh(self, version, code=0):
+        """What GitHub would send: an installer that only notes how it was run."""
+        self.write('download', "#!/usr/bin/env bash\n: <<'LFG_PROGRAM_END'\nVERSION = '%s'\nLFG_PROGRAM_END\n"
+                               'echo "installer program-only=${LFG_PROGRAM_ONLY:-} quiet=${LFG_QUIET:-}" '
+                               '>> "$LFG_TEST_DIR/calls.log"\nexit %d\n' % (version, code))
+
+    def installer_runs(self):
+        return [c for c in self.calls() if c.startswith('installer')]
+
+    def test_a_copy_that_is_not_installed_never_checks(self):
+        self.assertEqual(self.use('status'), 0)
+        self.assertEqual(self.spawned(wait=False), [])
+        self.assertFalse(os.path.exists(lfg.STATE + '/update-checked'))
+
+    def test_checks_once_a_day_in_the_background(self):
+        self.installed()
+        self.assertEqual(self.use('status'), 0)
+        got = self.spawned()
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].endswith('-I %s update --auto' % os.path.realpath(lfg.__file__)), got)
+        self.assertTrue(os.path.exists(lfg.STATE + '/update-checked'))
+        self.use('status')
+        self.use('+1')  # not on: asks the password and starts; still no second check today
+        self.assertEqual(len(self.spawned(wait=False)), 1)
+        day_ago = time.time() - 25 * 3600
+        os.utime(lfg.STATE + '/update-checked', (day_ago, day_ago))
+        self.use('status')
+        stop = time.time() + 5
+        while len(self.spawned(wait=False)) < 2 and time.time() < stop:
+            time.sleep(0.05)
+        self.assertEqual(len(self.spawned(wait=False)), 2)
+
+    def test_help_version_update_and_uninstall_never_check(self):
+        self.installed()
+        for args in (['help'], ['--version'], ['update', 'on'], ['bad-word']):
+            self.use(*args)
+        self.assertEqual(self.spawned(wait=False), [])
+
+    def test_off_switch(self):
+        self.installed()
+        self.assertEqual(self.use('update', 'off'), 0)
+        self.assertIn('no longer updates itself', self.out)
+        self.assertTrue(all(len(l) < 80 for l in self.out.splitlines()), self.out)
+        self.use('status')
+        self.assertEqual(self.spawned(wait=False), [])
+        self.assertEqual(self.use('update', 'on'), 0)
+        with mock.patch.dict(os.environ, {'LFG_SELF_UPDATE': '0'}):
+            self.use('status')
+        self.assertEqual(self.spawned(wait=False), [])
+        self.use('status')
+        self.assertEqual(len(self.spawned()), 1)
+
+    def test_the_note_is_said_once_and_only_for_the_version_running(self):
+        self.installed()
+        os.makedirs(lfg.STATE, exist_ok=True)
+        open(lfg.STATE + '/update-checked', 'w').close()
+        self.write('state/updated', '1.0.0 %s\n' % lfg.VERSION)
+        self.use('status')
+        self.assertIn('lfg updated itself', self.err)
+        self.assertIn('1.0.0 → %s' % lfg.VERSION, self.err)
+        self.assertNotIn('updated itself', self.out)  # never mixed into what an agent reads from status
+        self.use('status')
+        self.assertNotIn('updated itself', self.err)
+        self.write('state/updated', '1.0.0 1.0.5\n')  # older than what runs: dropped quietly
+        self.use('status')
+        self.assertNotIn('updated itself', self.err)
+        self.assertFalse(os.path.exists(lfg.STATE + '/updated'))
+
+    def test_background_update_installs_the_program_only_and_leaves_a_note(self):
+        self.installed()
+        self.fake_sh('9.9.9')
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        self.assertEqual(self.installer_runs(), ['installer program-only=1 quiet=1'])
+        self.assertEqual(self.read('state/updated').strip(), '%s 9.9.9' % lfg.VERSION)
+        self.assertIn('updated %s → 9.9.9' % lfg.VERSION, self.out)
+        self.assertFalse(os.path.exists(lfg.STATE + '/update-lock'))
+
+    def test_typed_update_runs_the_whole_installer_and_drops_an_old_note(self):
+        self.installed()
+        self.fake_sh('9.9.9')
+        os.makedirs(lfg.STATE, exist_ok=True)
+        self.write('state/updated', '1.0.0 %s\n' % lfg.VERSION)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.lfg('update'), 0)
+        self.assertEqual(self.installer_runs(), ['installer program-only= quiet=1'])
+        self.assertFalse(os.path.exists(lfg.STATE + '/updated'))
+        self.assertIn('updated %s → 9.9.9' % lfg.VERSION, self.out)
+
+    def test_background_update_never_puts_back_a_removed_lfg(self):
+        self.fake_sh('9.9.9')  # nothing installed
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        self.assertEqual(self.installer_runs(), [])
+        self.assertIn('no longer installed', self.out)
+
+    def test_one_update_at_a_time(self):
+        self.installed()
+        self.fake_sh('9.9.9')
+        os.makedirs(lfg.STATE + '/update-lock')
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.lfg('update'), 1)
+        self.assertIn('another lfg update', err.getvalue())
+        self.assertEqual(self.installer_runs(), [])
+        old = time.time() - 2 * 3600  # left by an update that was killed: taken over
+        os.utime(lfg.STATE + '/update-lock', (old, old))
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        self.assertEqual(len(self.installer_runs()), 1)
+
+    def test_a_background_update_that_fails_never_errors_or_leaves_a_note(self):
+        self.installed()
+        self.fake_sh('9.9.9', code=1)
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        self.assertIn('did not finish', self.out)
+        self.assertFalse(os.path.exists(lfg.STATE + '/updated'))
+        os.unlink(self.d + '/download')  # no internet
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        self.assertIn("couldn't reach GitHub", self.out)
+
+    def test_nothing_newer_does_nothing(self):
+        self.installed()
+        self.fake_sh(lfg.VERSION)
+        self.assertEqual(self.lfg('update', '--auto'), 0)
+        self.assertEqual(self.installer_runs(), [])
+        self.assertFalse(os.path.exists(lfg.STATE + '/updated'))
+
+    def test_uninstall_waits_for_an_update_that_is_running(self):
+        os.makedirs(lfg.SHARE)
+        open(lfg.SHARE + '/lfg', 'w').close()  # a plain file: nothing outside the sandbox can point at it
+        os.makedirs(lfg.STATE + '/update-lock')
+        slept = []
+
+        def update_finishes(secs):
+            slept.append(secs)
+            os.rmdir(lfg.STATE + '/update-lock')
+        with mock.patch.object(lfg.time, 'sleep', side_effect=update_finishes):
+            self.assertEqual(self.use('uninstall'), 0, self.out)
+        self.assertEqual(len(slept), 1)
+        self.assertIn('waiting for an lfg update', self.err)
+        self.assertFalse(os.path.exists(lfg.SHARE))
+        self.assertFalse(os.path.exists(lfg.STATE))
+
+    def test_the_version_line_is_what_older_lfgs_look_for(self):
+        """1.0.0's updater reads VERSION with exactly this pattern; anything after it on the line and 1.0.0
+        users could never update again."""
+        with open(lfg.__file__, 'rb') as f:
+            found = re.search(rb"^VERSION = '([0-9.]+)'$", f.read(), re.M)
+        self.assertEqual(found.group(1).decode(), lfg.VERSION)
+
+
+class FirstRun(Sandbox):
+    """The installer's welcome, like ccd's: what lfg is, whether the Mac is ready, an offer to switch it on."""
+
+    def asking(self, pick):
+        test = self
+
+        class FakeAsk:
+            def __init__(self):
+                test.said, test.questions = [], []
+
+            def cols(self):
+                return 80
+
+            def say(self, lines):
+                test.said += [''.join(t for t, _ in l) for l in lines]
+
+            def choose(self, question, options, at=0):
+                test.questions.append((question, options))
+                return pick
+
+            def close(self):
+                pass
+        return mock.patch.object(lfg, 'Ask', FakeAsk)
+
+    def watched(self, pick):
+        out = TTY()
+        with self.asking(pick), redirect_stdout(out):
+            rc = lfg.main(['setup'])
+        self.out = out.getvalue()
+        return rc
+
+    def test_nobody_watching_gets_plain_lines_and_no_question(self):
+        self.assertEqual(self.lfg('setup'), 0)
+        self.assertIn('lfg %s is installed' % lfg.VERSION, self.out)
+        self.assertIn('lfg status', self.out)
+        self.assertIn('updates itself', self.out)
+        self.assertNotIn('\x1b', self.out)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.lfg('installed'), 0)  # the old name, still answered
+        self.assertIn('is installed', self.out)
+
+    def test_welcome_then_not_now_changes_nothing(self):
+        self.assertEqual(self.watched(1), 0)
+        self.assertTrue(any('✦ lfg  v' + lfg.VERSION in l for l in self.said), self.said)
+        self.assertTrue(any('An admin account' in l for l in self.said), self.said)
+        self.assertEqual(self.questions[0][0], 'Keep this Mac awake now?')
+        self.assertIn('until ', self.questions[0][1][0][1])
+        self.assertIn('is ready', self.out)
+        self.assertIn('lfg status', self.out)
+        self.assertEqual([c for c in self.calls() if c.startswith('sudo')], [])
+        self.assertEqual(lfg.status()['kind'], 'off')
+
+    def test_esc_changes_nothing(self):
+        self.assertEqual(self.watched(None), 0)
+        self.assertEqual([c for c in self.calls() if c.startswith('sudo')], [])
+        self.assertIn('is ready', self.out)
+
+    def test_switch_it_on_starts_a_three_hour_run(self):
+        self.assertEqual(self.watched(0), 0)
+        s = lfg.status()
+        self.assertEqual(s['kind'], 'on')
+        self.assertAlmostEqual(s['until'] - time.time(), 3 * 3600, delta=60)
+        self.assertEqual(len(self.asked), 1)  # the password, once
+        self.assertIn('On until', self.out)
+        self.assertIn('is ready', self.out)
+
+    def test_already_on_shows_it_and_asks_nothing(self):
+        self.assertEqual(self.lfg('2'), 0)
+        self.assertEqual(self.watched(0), 0)
+        self.assertEqual(self.questions, [])
+        self.assertTrue(any('lfg is on until' in l for l in self.said), self.said)
+
+    def test_a_standard_account_is_told_up_front(self):
+        self.write('groups', 'staff everyone')
+        self.assertEqual(self.watched(1), 0)
+        self.assertTrue(any('A standard account' in l for l in self.said), self.said)
+
+    def test_every_line_fits_80_columns(self):
+        self.assertEqual(self.watched(1), 0)
+        for l in self.said + self.out.splitlines() + [''.join(t for t, _ in r) for r in lfg.welcome(80)]:
+            self.assertLess(len(l), 80, l)
+
+    def test_the_offer_fits_80_columns_late_at_night(self):
+        import datetime
+        night = datetime.datetime(2026, 12, 1, 22, 30).timestamp()  # ends 'tomorrow'
+        question, options = lfg.offer(night)
+        self.assertIn('tomorrow', options[0][1])
+        for label, sub in options:
+            self.assertLess(len('  ❯ 1. ' + label + '  · ' + sub), 80, label + sub)
+
+    def test_an_lfg_that_typing_wont_reach_is_never_offered(self):
+        with mock.patch.dict(os.environ, {'LFG_UNREACHABLE': '1'}):
+            self.assertEqual(self.watched(0), 0)
+        self.assertEqual(self.questions, [])
+        self.assertTrue(any('reaches something else' in l for l in self.said), self.said)
+        self.assertEqual(lfg.status()['kind'], 'off')
+        self.assertEqual([c for c in self.calls() if c.startswith('sudo')], [])
+
+    def test_ctrl_c_while_the_mac_is_read_stops_quietly(self):
+        with mock.patch.object(lfg, 'status', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.watched(0), 0)
+        self.assertIn('nothing changed', self.out)
+        self.assertEqual(self.calls(), [])
+
+    def test_nobody_answering_skips_the_question(self):
+        """A script driving a terminal (tmux, expect) must not hang the install at the question."""
+        import pty
+        main, sub = pty.openpty()  # no size set: as a script's terminal often is
+        # The terminal's side is another program, as a real terminal is (restoring the terminal waits until what
+        # was drawn has been read, and Python doesn't let a thread of this process read meanwhile).
+        screen = subprocess.Popen(['/bin/cat'], stdin=main, stdout=subprocess.PIPE)
+        os.close(main)
+        try:
+            q = lfg.Ask.__new__(lfg.Ask)
+            q.fd, q.old = sub, termios.tcgetattr(sub)
+            with mock.patch.object(lfg, 'IDLE', 0.3):
+                started = time.time()
+                got = q.choose(*lfg.offer(time.time()))
+            self.assertIsNone(got)
+            self.assertLess(time.time() - started, 5)
+            pending = getattr(termios, 'PENDIN', 0)  # set by the terminal driver itself, not by lfg
+            self.assertEqual(termios.tcgetattr(sub)[3] & ~pending, q.old[3] & ~pending)  # put back as it was
+        finally:
+            os.close(sub)
+        shown = screen.communicate(timeout=10)[0]
+        self.assertIn(b'skipped', shown)
 
 
 class Pieces(unittest.TestCase):
