@@ -47,6 +47,7 @@ fi
 IFS= read -r pw
 echo "sysadminctl $*" >> "$D/calls.log"
 [ "$pw" = testpw ] || exit 253
+[ -f "$D/pw_changed" ] && exit 253
 echo "$2" > "$D/lock"
 ''',
     'caffeinate': r'''#!/bin/bash
@@ -259,20 +260,26 @@ class Ending(Sandbox):
         self.assertEqual(self.read('sleepdisabled').strip(), '1')
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), second - time.time() + 6))
         self.assertEqual(len([c for c in self.calls() if c.startswith('pmset disablesleep 0')]), 1)
-        self.assertEqual(len([c for c in self.calls() if c.startswith('osascript')]), 1)  # the relock window
+        self.assertTrue(self.wait(lambda: self.read('lock').strip() == 'immediate', 3))  # put back by itself
+        self.assertIn('sysadminctl -screenLock immediate -password -', self.calls())
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])  # no window, no second password
         self.assertTrue(self.wait(lambda: not self.awake_running(), 3))  # keep-awake ends with it
         self.assertEqual(lfg.status()['kind'], 'off')
 
-    def test_off_puts_everything_back_with_no_window(self):
+    def test_off_needs_no_password_and_puts_everything_back_with_no_window(self):
         self.lfg('2')
+        self.answers = [AssertionError('asked for a password')]
         self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(len(self.asked), 1)  # the start's, only
         self.assertEqual(self.read('sleepdisabled').strip(), '0')
         self.assertEqual(self.read('lock').strip(), 'immediate')
-        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 5))
+        self.assertEqual(self.loops(), (0, 0))
         self.assertTrue(self.wait(lambda: not self.awake_running(), 3))
         time.sleep(1)
         self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
-        self.assertEqual(len([c for c in self.calls() if c.startswith('pmset disablesleep 0')]), 2)  # now + the loop
+        self.assertEqual(len([c for c in self.calls() if c.startswith('pmset disablesleep 0')]), 1)  # the loop's
+        self.assertFalse([c for c in self.calls() if re.match(r'sudo \S+/pmset -a disablesleep 0$', c)])
+        self.assertIn('Turning lfg off', self.out)
         self.assertIn('lfg is off', self.out)
 
     def test_zero_means_off(self):
@@ -424,24 +431,120 @@ class ScreenLock(Sandbox):
         self.assertEqual(self.lfg('off'), 0, self.out)
         self.assertEqual(self.read('lock').strip(), '300')
 
-    def test_the_window_at_the_end_puts_back_the_delay(self):
+    def test_the_end_puts_back_the_delay_by_itself(self):
         self.write('lock', '300')
         self.assertEqual(self.lfg('0.0015'), 0, self.out)
-        self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], 30))
-        osa = [c for c in self.calls() if c.startswith('osascript')][0]
-        self.assertIn('screenLock 300 -password', osa)
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        self.assertTrue(self.wait(lambda: self.read('lock').strip() == '300', 3))
+        self.assertIn('sysadminctl -screenLock 300 -password -', self.calls())
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
 
     def test_an_ignored_window_does_not_make_off_the_new_normal(self):
         self.write('lock', '300')
         self.assertEqual(self.lfg('2'), 0, self.out)
-        self.write('state/until', '0')  # it ends; the lock window is ignored, so the lock stays off
+        self.write('pw_changed', '')  # the held password no longer works, so the lock stays off at the end
+        self.write('state/until', '0')
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 15))
+        os.remove(self.d + '/pw_changed')
         self.write('sleepdisabled', '0')
         self.assertEqual(self.read('lock').strip(), 'off')
         self.assertEqual(self.lfg('2'), 0, self.out)  # a new run
         self.assertEqual(self.read('state/lock-before').strip(), '300')
         self.assertEqual(self.lfg('off'), 0, self.out)
         self.assertEqual(self.read('lock').strip(), '300')
+
+
+class HeldPassword(Sandbox):
+    """The password is typed once, at the start (his pick, 2 Dec 2026: "Once per start"). The keep-awake loop
+    holds it in memory and puts the screen lock back by itself, at the end or on lfg off."""
+
+    def test_a_natural_end_asks_nothing_and_opens_no_window(self):
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)  # ~5 s
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        self.assertTrue(self.wait(lambda: self.read('lock').strip() == 'immediate', 3))
+        self.assertEqual(self.read('sleepdisabled').strip(), '0')
+        self.assertEqual(len(self.asked), 1)
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
+        self.lfg('status')
+        self.assertNotIn('screen lock', self.out)
+
+    def test_the_loop_says_it_holds_the_password_and_the_list_says_off_needs_none(self):
+        self.lfg('2')
+        s = lfg.status()
+        self.assertTrue(s['holds'])
+        off = [c for c in lfg.choices(s) if c[0] == 'off'][0]
+        self.assertIn('no password', off[3])
+
+    def test_with_no_terminal_an_agent_can_turn_it_off(self):
+        self.lfg('2')
+        self.answers = [lfg.NoTerminal]
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(lfg.status()['kind'], 'off')
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_a_held_password_that_stopped_working_opens_the_window_at_a_natural_end(self):
+        self.write('lock', '300')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.write('pw_changed', '')  # he changed his Mac password during the run
+        self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], 30))
+        osa = [c for c in self.calls() if c.startswith('osascript')][0]
+        self.assertIn('screenLock 300 -password', osa)
+        self.assertEqual(self.read('lock').strip(), 'off')
+
+    def test_off_asks_for_the_password_when_the_lock_did_not_come_back(self):
+        self.lfg('2')
+        self.write('pw_changed', '')
+
+        def types_his_new_password(prompt):
+            if os.path.exists(self.d + '/pw_changed'):
+                os.remove(self.d + '/pw_changed')
+            return self.fake_ask(prompt)
+        lfg.ask.side_effect = types_his_new_password
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(len(self.asked), 2)
+        self.assertIn("didn't all come back by themselves", self.out)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+        self.assertEqual(self.read('sleepdisabled').strip(), '0')
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])  # lfg off never opens the window
+
+    def test_a_loop_that_never_got_the_password_falls_back_to_the_window(self):
+        real = subprocess.Popen
+
+        def no_password_handed(*a, **kw):
+            p = real(*a, **kw)
+            if 'lfg-user' in a[0]:
+                p.stdin.close()  # lfg could not hand it over
+                p.stdin = io.StringIO()
+            return p
+        with mock.patch.object(lfg.subprocess, 'Popen', side_effect=no_password_handed):
+            self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], 30))
+        self.assertFalse([c for c in self.calls() if c.startswith('sysadminctl -screenLock immediate')])
+
+    def test_a_run_started_by_an_older_lfg_still_asks_to_turn_off(self):
+        """Updated mid-run: the loops that are running came from 1.1.0, which hold no password."""
+        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+        old = subprocess.run(['git', '-C', repo, 'show', '3929d68:lfg'], capture_output=True, text=True)
+        if old.returncode or "VERSION = '1.1.0'" not in old.stdout:
+            self.skipTest('no git history here')
+        with open(self.d + '/lfg_110.py', 'w') as f:
+            f.write(old.stdout)
+        v110 = SourceFileLoader('lfg_110', self.d + '/lfg_110.py').load_module()
+        names = ('SUDO', 'PMSET', 'SYSADMINCTL', 'CAFFEINATE', 'OSASCRIPT', 'PS', 'ID', 'CURL', 'ROOT', 'TICK', 'STATE',
+                 'DEADLINE', 'LOG', 'STARTED', 'LOCK_BEFORE', 'SHARE', 'HOME')
+        with mock.patch.multiple(v110, **{n: getattr(lfg, n) for n in names}), \
+                mock.patch.object(v110, 'ask', side_effect=self.fake_ask), \
+                mock.patch.object(v110, 'Menu', side_effect=OSError('no terminal in tests')), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(v110.main(['2']), 0)
+        s = lfg.status()
+        self.assertEqual((s['kind'], s['holds']), ('on', False))
+        self.assertIn('asks your password', [c for c in lfg.choices(s) if c[0] == 'off'][0][3])
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(len(self.asked), 2)
+        self.assertNotIn('Turning lfg off', self.out)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+        self.assertEqual(self.read('sleepdisabled').strip(), '0')
 
 
 class Review(Sandbox):
