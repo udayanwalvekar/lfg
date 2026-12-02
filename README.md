@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/lfg/main/lfg.sh | ba
 
 It opens with a short welcome and offers to switch lfg on right away. You can also download [`lfg.sh`](lfg.sh) and run `bash lfg.sh`.
 
-**Needs:** a Mac, an admin account on it (you type your Mac password to start and to stop), and Python 3.9 or newer (it comes with Apple's Command Line Tools: `xcode-select --install`).
+**Needs:** a Mac, an admin account on it (you type your Mac password once, when you turn it on), and Python 3.9 or newer (it comes with Apple's Command Line Tools: `xcode-select --install`).
 
 The installer puts the program in `~/.local/share/lfg` and the `lfg` command in a folder already on your PATH. It changes no Mac settings. (Only if no suitable folder is on your PATH does it add `~/.local/bin` to it, in `~/.zshrc`, or `~/.bash_profile` if your shell is bash.)
 
@@ -82,7 +82,7 @@ Pick Custom and type the hours: the new end time shows as you type.
 | `lfg 6` | On for 6 hours from now. Never cuts a longer run short. |
 | `lfg` (while on) | Shows when it started, when it ends and how long is left, then lets you add 3 hours, 6 hours or any number you type, turn it off, or leave it. |
 | `lfg +2` | Adds 2 hours to the current end. No password while it's on. |
-| `lfg off` | Off now: sleep and your screen lock come back. Asks your password. |
+| `lfg off` | Off now: sleep and your screen lock come back. No password. |
 | `lfg status` | Says whether it is on and until when. Changes nothing. |
 | `lfg update` | Gets the newest lfg right now. You rarely need it: lfg updates itself (see below). A run that is on keeps going. |
 | `lfg uninstall` | Removes lfg. If a run is on or left something off, it asks you to run `lfg off` first. |
@@ -91,12 +91,12 @@ lfg updates itself, like Claude Code. About once a day, when you use it, it chec
 
 ## What it does
 
-While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. When the time is up, lid sleep comes back by itself and a Terminal window asks for your password to put the screen lock back the way you had it (if you keep it off, there's no window and it stays off). If that window doesn't show up, run `lfg off`.
+While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. When the time is up, or you type `lfg off`, lid sleep and the screen lock come back by themselves, the way you had them (if you keep the screen lock off, it stays off). So it doesn't have to ask again, lfg keeps the password you typed at the start in memory while it's on, never on disk, and forgets it when it ends. If macOS doesn't take it (say you changed your password in between), a Terminal window asks for it at the end, or `lfg off` asks for it right there.
 
 - **Anyone who opens the lid gets in without a password while it's on.** Keep the laptop with you, or turn lfg off before you leave it somewhere.
 - Don't put the Mac in a bag while it's on: a closed laptop that stays awake gets hot.
-- Adding time needs no password, so an agent can run `lfg +3` while you're away. That also means any program on your Mac can push the end time out, up to 72 hours ahead.
-- If the Mac restarts during a run, lid sleep stays off until you run `lfg off`. `lfg status` tells you when that's the case.
+- Adding time and turning it off need no password, so an agent can run `lfg +3` or `lfg off` while you're away. That also means any program on your Mac can push the end time out, up to 72 hours ahead.
+- If the Mac restarts during a run, lid sleep and the screen lock stay off until you run `lfg off` (it asks your password then). `lfg status` tells you when that's the case. If you log out during a run, run `lfg off` when you're back.
 - Every step is written to `~/.lfg/log`. Your password never is.
 
 ## Remove it
