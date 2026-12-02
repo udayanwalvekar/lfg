@@ -67,7 +67,8 @@ background and installs it for next time. `lfg update off` turns that off, `lfg 
 
 How it works: one time on disk (~/.lfg/until) says when it ends. Two small background loops read it every
 5 seconds: one (run as admin) turns lid sleep back on when the time has passed, the other keeps the Mac
-awake until then and, at the end, turns the screen lock back on with the password you typed at the start.
+awake until then and, at the end, turns the screen lock back on with the password you typed at the start
+(lid sleep comes back a few seconds after it).
 It holds that password in memory only (never on disk or on a command line) and forgets it then; if macOS
 won't take it, a Terminal window asks for it. Extending = writing a later time; nothing is restarted.
 https://github.com/udayanwalvekar/lfg
@@ -92,6 +93,7 @@ CAFFEINATE, OSASCRIPT, PS, SH = '/usr/bin/caffeinate', '/usr/bin/osascript', '/b
 CURL, NOTHING = '/usr/bin/curl', '/usr/bin/true'
 ROOT = 'root'  # the user the admin loop runs as
 TICK = 5  # seconds between the loops' looks at the end time (lfg off waits for the admin loop's next look)
+GRACE = 3  # looks the admin loop waits after a natural end, so the screen lock is back before lid sleep
 LOOP_WAIT = 30  # how long lfg waits for loops to finish (loops started by lfg 1.1.0 and older look every 20 s)
 DEFAULT_HOURS = 3
 MAX_HOURS = 72  # an end further away than this is refused here and ignored by the loops (a typo, not a wish)
@@ -105,9 +107,12 @@ _READ = ('e=; if [ -f "$f" ] && [ ! -L "$f" ]; then e=$(/usr/bin/head -c 12 "$f"
          'now=$(/bin/date +%s); '
          'case $e in ""|*[!0-9]*|???????????*) e=$good;; esac; '
          '[ "$e" -gt $((now + cap)) ] && e=$good; good=$e; [ "$now" -ge "$e" ] && break; ')
-# As admin: lid sleep comes back once the end has passed.
-ROOT_LOOP = ('f=$1; tick=$2; good=$3; pmset=$4; cap=$5; '
-             'while :; do ' + _READ + '/bin/sleep "$tick"; done; "$pmset" -a disablesleep 0')
+# As admin: lid sleep comes back once the end has passed, $6 seconds later at a natural end, so the keep-awake
+# loop has put the screen lock back first (a Mac whose lid is shut sleeps the moment lid sleep returns). 0 = now.
+ROOT_LOOP = ('f=$1; tick=$2; good=$3; pmset=$4; cap=$5; g=${6:-0}; '
+             'while :; do ' + _READ.replace('[ "$now" -ge "$e" ] && break; ',
+                                             '[ "$e" -eq 0 ] && break; [ "$now" -ge $((e + g)) ] && break; ') +
+             '/bin/sleep "$tick"; done; "$pmset" -a disablesleep 0')
 # As him: keep the Mac awake (caffeinate ends by itself if this loop is killed), and at the end (natural or
 # lfg off) put the screen lock back as it was ($10), with the password lfg handed it on stdin when it started.
 # The password lives only in this shell's memory: read with the read builtin, given to sysadminctl through a
@@ -116,15 +121,18 @@ ROOT_LOOP = ('f=$1; tick=$2; good=$3; pmset=$4; cap=$5; '
 # ($6 osascript, or a program that does nothing when the lock was off before lfg); after lfg off, lfg itself
 # sees it and asks. Screen lock off before lfg ($10 = off): nothing to put back.
 HOLDS = 'IFS= read -r pw;'  # in the command line of a keep-awake loop that holds the password (lfg 1.2.0 and up)
-USER_LOOP = ('f=$1; tick=$2; good=$3; caff=$4; cap=$5; osa=$6; sa=$9; was=${10}; c=; pw=; ' + HOLDS +
+USER_LOOP = ('f=$1; tick=$2; good=$3; caff=$4; cap=$5; osa=$6; sa=$9; was=${10}; log=${11}; c=; pw=; r=; ' + HOLDS +
              ' exec </dev/null; '
              'while :; do ' + _READ +
              'if [ -z "$c" ] || ! kill -0 "$c" 2>/dev/null; then "$caff" -dimsu -t 259200 -w $$ & c=$!; fi; '
              '/bin/sleep "$tick"; done; '
              '[ -n "$c" ] && kill "$c" 2>/dev/null; '
              'if [ "$was" != off ]; then '
-             '[ -n "$pw" ] && printf "%s\\n" "$pw" | "$sa" -screenLock "$was" -password - >/dev/null 2>&1; pw=; '
+             'if [ -n "$pw" ]; then printf "%s\\n" "$pw" | "$sa" -screenLock "$was" -password - >/dev/null 2>&1; '
+             'r=$?; else r=none; fi; pw=; '
+             'echo "$(/bin/date "+%Y-%m-%d %H:%M:%S")  screen lock back to $was with the held password: $r" >>"$log"; '
              'case $("$sa" -screenLock status 2>&1) in *"screenLock is off"*) '
+             'echo "$(/bin/date "+%Y-%m-%d %H:%M:%S")  screen lock still off" >>"$log"; '
              '[ "$e" -ne 0 ] && "$osa" -e "$7" -e "$8";; esac; fi; pw=')
 def relock(value):
     """The Terminal window's script, only when the held password didn't put the lock back at a natural end:
@@ -366,6 +374,8 @@ def describe(s, out=None):
         aside('Started %s, %s ago' % (since(s['started'], s['now']), span(s['now'] - s['started'])), out)
         if not s['sleep_off']:
             aside('But lid sleep is back ON: something else changed it. lfg 0, then lfg, sets it right.', out)
+    elif s['kind'] == 'stuck' and (s['admin'] or s['awake']):  # its end has passed: the loops are finishing
+        say('·', 'lfg is finishing', 'sleep and the screen lock come back in a few seconds', style='2', out=out)
     elif s['kind'] == 'stuck':
         say('!', 'Lid sleep is off and nothing will turn it back on', style=colour(AMBER), out=out)
         aside('Left over from an earlier run, or set by something else. lfg starts a fresh run; lfg off puts it back.', out)
@@ -477,8 +487,8 @@ def start(end, pw):
     was = read_lock_before() or 'immediate'
     if not s['admin']:
         subprocess.run([SUDO, '-S', '-p', '', '-b', SH, '-c', ROOT_LOOP, 'lfg-root', DEADLINE, str(TICK), str(end),
-                        PMSET, str(MAX_HOURS * 3600)], input=pw + '\n', text=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, start_new_session=True, timeout=30)
+                        PMSET, str(MAX_HOURS * 3600), str(GRACE * TICK)], input=pw + '\n', text=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, timeout=30)
         if not wait_for(lambda x: x['admin'])['admin']:
             log('admin loop did not start: nothing else changed')
             return status()
@@ -487,7 +497,7 @@ def start(end, pw):
     if not s['awake']:
         loop = subprocess.Popen([SH, '-c', USER_LOOP, 'lfg-user', DEADLINE, str(TICK), str(end), CAFFEINATE,
                                  str(MAX_HOURS * 3600), NOTHING if was == 'off' else OSASCRIPT,
-                                 'tell application "Terminal" to activate', relock(was), SYSADMINCTL, was],
+                                 'tell application "Terminal" to activate', relock(was), SYSADMINCTL, was, LOG],
                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True, text=True)
         try:  # the password, on its stdin only: the loop puts the screen lock back with it at the end
@@ -512,12 +522,22 @@ def put_back(s):
     return not s['admin'] and not s['awake'] and not s['sleep_off'] and not lock_bad(s)
 
 
+def free_off(s):
+    """The loops still running can put back everything that is left, with no password: lid sleep (the admin
+    loop) and the screen lock (a keep-awake loop that holds the password). Also true in the seconds after a
+    natural end while they are finishing."""
+    if not (s.get('admin') or s.get('awake')):
+        return False
+    return (not lock_bad(s) or s.get('holds')) and (not s['sleep_off'] or bool(s.get('admin')))
+
+
 def turn_off_free():
     """This run's loops put everything back by themselves: the admin loop lid sleep, the keep-awake loop the
-    screen lock with the password it holds. 0 tells them to, at their next look."""
+    screen lock with the password it holds. 0 tells them to, at their next look. The keep-awake loop puts the
+    lock back before it ends, so once both loops are gone the answer is in."""
     write_end(0)
     log('off (no password): told the loops')
-    new = wait_for(put_back, LOOP_WAIT)
+    new = wait_for(lambda x: not x['admin'] and not x['awake'], LOOP_WAIT)
     log('off (no password): loops %s, lid sleep off %s, screen lock off %s'
         % (bool(new['admin'] or new['awake']), new['sleep_off'], new['lock_off']))
     return new
@@ -540,7 +560,7 @@ def choices(s):
             ('add', 6, 'Add 6 hours', 'until ' + clock(base + 6 * 3600, s['now'])),
             ('custom', None, 'Custom…', 'type how many hours to add'),
             ('off', 0, 'Turn it off now', 'sleep and screen lock come back · ' +
-             ('no password' if s.get('holds') else 'asks your password')),
+             ('no password' if free_off(s) else 'asks your password')),
             ('leave', 0, 'Leave it as it is', '')]
 
 
@@ -1171,7 +1191,7 @@ def act(what, hours, s):
             describe(s)
             return 0
         more = ''
-        if s['kind'] == 'on' and s['holds']:  # this run puts it all back by itself: no password
+        if free_off(s):  # the loops put it all back by themselves: no password
             say('✦', 'Turning lfg off', 'sleep and your screen lock come back in a few seconds')
             with Busy():
                 new = turn_off_free()
@@ -1220,7 +1240,8 @@ def act(what, hours, s):
     end = int(s['now'] + hours * 3600)
     pw = password('lfg · keep the Mac awake with the lid shut until %s (%s)' % (clock(end, s['now']),
                                                                               hours_words(hours)),
-                  'Lid sleep was left off by an earlier lfg; this sorts that out too.' if s['kind'] == 'stuck' else '')
+                  'Lid sleep was left off by an earlier lfg; this sorts that out too.'
+                  if s['kind'] == 'stuck' and not (s['admin'] or s['awake']) else '')
     if pw is None:
         return 1
     with Busy():

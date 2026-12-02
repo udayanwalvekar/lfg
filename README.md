@@ -91,12 +91,12 @@ lfg updates itself, like Claude Code. About once a day, when you use it, it chec
 
 ## What it does
 
-While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. When the time is up, or you type `lfg off`, lid sleep and the screen lock come back by themselves, the way you had them (if you keep the screen lock off, it stays off). So it doesn't have to ask again, lfg keeps the password you typed at the start in memory while it's on, never on disk, and forgets it when it ends. If macOS doesn't take it (say you changed your password in between), a Terminal window asks for it.
+While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. When the time is up, or you type `lfg off`, lid sleep and the screen lock come back by themselves, the way you had them (if you keep the screen lock off, it stays off). So it doesn't have to ask again, lfg keeps the password you typed at the start in memory while it's on, never on disk, and forgets it when it ends. If macOS doesn't take it (say you changed your password in between), a Terminal window asks for it at the end, or `lfg off` asks for it right there.
 
 - **Anyone who opens the lid gets in without a password while it's on.** Keep the laptop with you, or turn lfg off before you leave it somewhere.
 - Don't put the Mac in a bag while it's on: a closed laptop that stays awake gets hot.
 - Adding time and turning it off need no password, so an agent can run `lfg +3` or `lfg off` while you're away. That also means any program on your Mac can push the end time out, up to 72 hours ahead.
-- If the Mac restarts or you log out during a run, lid sleep and the screen lock stay off until you run `lfg off` (it asks your password then). `lfg status` tells you when that's the case.
+- If the Mac restarts during a run, lid sleep and the screen lock stay off until you run `lfg off` (it asks your password then). `lfg status` tells you when that's the case. If you log out during a run, run `lfg off` when you're back.
 - Every step is written to `~/.lfg/log`. Your password never is.
 
 ## Remove it

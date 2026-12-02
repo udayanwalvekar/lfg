@@ -521,6 +521,51 @@ class HeldPassword(Sandbox):
         self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], 30))
         self.assertFalse([c for c in self.calls() if c.startswith('sysadminctl -screenLock immediate')])
 
+    def test_at_a_natural_end_the_lock_is_back_before_lid_sleep(self):
+        """A Mac whose lid is shut sleeps the moment lid sleep returns: the lock must already be on (review, 2 Dec)."""
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        calls = self.calls()
+        lock = calls.index('sysadminctl -screenLock immediate -password -')
+        sleep = [i for i, c in enumerate(calls) if c.startswith('pmset disablesleep 0')][0]
+        self.assertLess(lock, sleep, calls)
+
+    def test_the_loop_logs_how_the_lock_went_and_never_the_password(self):
+        self.lfg('0.0015')
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        self.assertIn('screen lock back to immediate with the held password: 0', self.read('state/log'))
+        self.write('lock', 'immediate')
+        self.lfg('0.0015')
+        self.write('pw_changed', '')
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        log = self.read('state/log')
+        self.assertIn('with the held password: 253', log)
+        self.assertIn('screen lock still off', log)
+        self.assertNotIn(PW, log)
+
+    def test_off_in_the_seconds_after_a_natural_end_needs_no_password(self):
+        self.lfg('0.0015')
+        end = lfg.read_end()
+        self.wait(lambda: time.time() > end + 0.3, 20)
+        s = lfg.status()
+        self.assertTrue(s['admin'] or s['awake'], 'the loops should still be finishing')
+        self.lfg('status')
+        self.assertIn('finishing', self.out)
+        self.answers = [lfg.NoTerminal]
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(lfg.status()['kind'], 'off')
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_the_held_password_only_ever_meets_shell_builtins(self):
+        """printf and read must be the shell's own (an outside printf would put the password on a command line for
+        a moment) and no here-doc (bash 3.2 writes those to a temp file). Checked on the Mac's real /bin/sh."""
+        self.assertNotIn('<<', lfg.USER_LOOP)
+        self.assertEqual(re.findall(r'(\S*)printf ', lfg.USER_LOOP), [''])
+        for word in ('printf', 'read', 'echo'):
+            said = subprocess.run(['/bin/sh', '-c', 'type ' + word], capture_output=True, text=True).stdout
+            self.assertIn('builtin', said, word)
+        self.assertNotIn('$pw', lfg.USER_LOOP.split('printf "%s\\n" "$pw"')[1].split('pw=;')[0])
+
     def test_a_run_started_by_an_older_lfg_still_asks_to_turn_off(self):
         """Updated mid-run: the loops that are running came from 1.1.0, which hold no password."""
         repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
