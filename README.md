@@ -71,7 +71,7 @@ Pick Custom and type the hours: the new end time shows as you type.
 | Lid open | Works fine (`-i`, the default) | Not&nbsp;needed | Works |
 | Lid closed | CLAMSHELL SLEEP or DARK WAKE, even with `-s` | Fully&nbsp;awake | Fully&nbsp;awake |
 | Performance, lid closed | DARK WAKE throttles CPU, memory, disk: 3x longer | 100% | 100% |
-| External display, keyboard, mouse | Not used | Needed | Not&nbsp;needed |
+| External display, keyboard, mouse | Doesn't help | Needed | Not&nbsp;needed |
 | Power plugged in | Needed for `-s` | Needed | Not&nbsp;needed |
 
 ## Commands
