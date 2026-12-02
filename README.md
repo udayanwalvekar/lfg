@@ -1,5 +1,35 @@
 # lfg
 
+## Why not caffeinate?
+
+**what caffeinate does**
+- stops your mac's idle sleep
+- `-i` is the default flag
+- `-s` blocks system sleep (but not dark wake)
+- works fine for lid open
+
+**what caffeinate does NOT do**
+- run at 100% with lid closed
+- closed lid is a CLAMSHELL event
+- apple forces CLAMSHELL SLEEP even in caffeinate
+- or your mac hits DARK WAKE
+- DARK WAKE throttles cpu, memory, disk
+- same task takes: 3x longer
+
+**how to avoid DARK WAKE**
+- apple's official way is external hardware
+- external display, keyboard, mouse
+- with power plugged in
+
+**what LFG does**
+- keeps your mac fully awake
+- keeps performance at 100%
+- works with the lid closed
+- everything apple officially supports
+- without the external hardware
+
+---
+
 **LFG = let's fucking go.** Type `lfg` and shut the lid: your Mac keeps working for as long as you said, then it can sleep again.
 
 I wanted my laptop to stay awake with the lid shut while things kept running: a long download, a render, an AI agent working through the night. I tried `caffeinate`, I tried apps, and none of them did the whole job. So I made my own.
@@ -40,9 +70,12 @@ Pick Custom and type the hours: the new end time shows as you type.
 
 | | `caffeinate` | `lfg` |
 |---|---|---|
-| Lid shut | The Mac still goes to sleep (unless it's on power with an external display) | The Mac stays awake |
+| Lid open | Works fine: stops idle sleep (`-i`, the default) | Works too |
+| Lid shut | Apple forces clamshell sleep, or the Mac hits dark wake | The Mac stays fully awake |
+| Speed with the lid shut | Dark wake throttles CPU, memory and disk: the same task takes 3x longer | 100% |
+| What it needs for the lid shut | Apple's official way: an external display, keyboard and mouse, with power plugged in | No external hardware |
 | Screen lock | Not touched | Off while it runs, then back the way you had it |
-| How long | Stops when you close its Terminal window | Keeps going after you close the window; add time whenever you like |
+| How long | Until you stop it, or for the seconds you give `-t` | For the hours you set; add time whenever you like |
 | At the end | Stops keeping the Mac awake | Lid sleep comes back by itself; a Terminal window asks for your password to put the screen lock back |
 | Password | None | Once to start, once to stop: keeping the Mac awake with the lid shut is a system setting, so it needs your admin password |
 
