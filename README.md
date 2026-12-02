@@ -71,11 +71,11 @@ Pick Custom and type the hours: the new end time shows as you type.
 | | `caffeinate` | `lfg` |
 |---|---|---|
 | Lid open | Works fine: stops idle sleep (`-i`, the default) | Works too |
-| Lid shut | Apple forces clamshell sleep, or the Mac hits dark wake | The Mac stays fully awake |
+| Lid shut | Even with `-s`: Apple forces clamshell sleep, or the Mac hits dark wake | The Mac stays fully awake |
 | Speed with the lid shut | Dark wake throttles CPU, memory and disk: the same task takes 3x longer | 100% |
 | What it needs for the lid shut | Apple's official way: an external display, keyboard and mouse, with power plugged in | No external hardware |
 | Screen lock | Not touched | Off while it runs, then back the way you had it |
-| How long | Until you stop it, or for the seconds you give `-t` | For the hours you set; add time whenever you like |
+| How long | Until you stop it, for the seconds you give `-t`, or until the command you give it ends | For the hours you set; add time whenever you like |
 | At the end | Stops keeping the Mac awake | Lid sleep comes back by itself; a Terminal window asks for your password to put the screen lock back |
 | Password | None | Once to start, once to stop: keeping the Mac awake with the lid shut is a system setting, so it needs your admin password |
 
