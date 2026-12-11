@@ -32,7 +32,8 @@ exec "$@"
 D="$LFG_TEST_DIR"
 case "$1" in
   -g) printf ' SleepDisabled\t\t%s\n sleep 1\n' "$(cat "$D/sleepdisabled" 2>/dev/null || echo 0)";;
-  -a) echo "$3" > "$D/sleepdisabled"; echo "pmset disablesleep $3 $(date +%s)" >> "$D/calls.log";;
+  -a) [ "$3" = 1 ] && [ -f "$D/fail_pmset" ] && exit 1
+      echo "$3" > "$D/sleepdisabled"; echo "pmset disablesleep $3 $(date +%s)" >> "$D/calls.log";;
 esac
 ''',
     'sysadminctl': r'''#!/bin/bash
@@ -98,7 +99,7 @@ cat "$LFG_TEST_DIR/groups" 2>/dev/null || echo "staff everyone admin"
 
 SANDBOXED = ('SUDO', 'PMSET', 'SYSADMINCTL', 'CAFFEINATE', 'OSASCRIPT', 'PS', 'ID', 'CURL', 'STATE', 'DEADLINE', 'LOG',
              'STARTED', 'LOCK_BEFORE', 'SHARE', 'HOME', 'LAUNCHCTL', 'TMUTIL', 'KEPT', 'HELPER_TOOLS', 'DAEMONS',
-             'HELPER_SOURCE', 'HELPER_DEADLINE')
+             'HELPER_SOURCE', 'HELPER_DEADLINE', 'CONSOLE')
 
 
 class Sandbox(unittest.TestCase):
@@ -123,7 +124,7 @@ class Sandbox(unittest.TestCase):
             # The helper's places and programs (lfg 1.2.0): all in the sandbox; "root" is this user here.
             LAUNCHCTL=b + 'launchctl', TMUTIL=b + 'tmutil', KEPT=self.d + '/kept', HELPER_TOOLS=self.d + '/tools',
             DAEMONS=self.d + '/daemons', HELPER_SOURCE=self.d + '/driver.py', HELPER_DEADLINE=state + '/until',
-            PYTHONS=(), ROOT_UID=os.getuid()),
+            PYTHONS=(), ROOT_UID=os.getuid(), CONSOLE=self.d + '/console'),
             # No helper unless a test puts one in: the old way (a password each time) is what most tests check.
             mock.patch.object(lfg, 'trusted_python', return_value=None)]
         for p in self.patches:
@@ -134,6 +135,7 @@ class Sandbox(unittest.TestCase):
                 raise SystemExit('refusing to run: %s is not the sandbox stand-in' % name)
         self.write('sleepdisabled', '0')
         self.write('lock', 'immediate')
+        self.write('console', '')  # he is logged in at the Mac (its owner is this user)
         self.asked = []
         self.answers = []
         self.ask = mock.patch.object(lfg, 'ask', side_effect=self.fake_ask)
@@ -715,6 +717,7 @@ class Helped(Sandbox):
         for d in ('tools', 'daemons'):
             os.makedirs('%s/%s' % (self.d, d))
         conf = {k: getattr(lfg, k) for k in SANDBOXED + ('ROOT', 'TICK', 'ROOT_UID')}
+        conf['HELPER_LOOK'] = 1  # the helper looks for left-over runs every second here
         conf['PYTHONS'], conf['__lfg__'] = [], lfg.__file__
         with open(self.d + '/conf.json', 'w') as f:
             json.dump(conf, f)
@@ -763,6 +766,7 @@ class Helped(Sandbox):
         self.assertIn('lfg is on', self.out)
         self.assertEqual(self.lfg('off'), 0, self.out)
         self.assertIn('lfg is off', self.out)
+        self.assertEqual(self.loops(), (0, 0))  # at once: `lfg off; lfg uninstall` works as the README says
         self.back_as_before()
         self.assertEqual(self.lfg('1'), 0, self.out)  # a new run, no password
         self.assertEqual(lfg.status()['kind'], 'on')
@@ -876,7 +880,7 @@ class Helped(Sandbox):
             self.assertFalse(r.get('ok'), ask)
         self.assertFalse(os.path.exists(self.d + '/pwned'))
         self.assertEqual(self.calls(), before + [c for c in self.calls()[len(before):] if 'status' in c or 'sudo-u' in c
-                                                 or c.startswith('launchctl asuser')])
+                                                 or c.startswith(('launchctl asuser', 'caffeinate'))])
         conn = mock.Mock()
         with mock.patch.object(lfg, 'peer', return_value=self.uid + 1):  # someone else's account
             self.assertEqual(lfg.helper_answer(conn, self.uid, [], []), dict(ok=False, why='not yours'))
@@ -940,6 +944,79 @@ class Helped(Sandbox):
         self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
         self.no_more_asking()
         self.assertEqual(self.lfg('1'), 0, self.out)
+
+    def test_a_made_up_root_loop_is_not_believed(self):
+        """Review: any account can start a setuid program under a made-up name that ps shows as root. Its real
+        uid stays the caller's, so neither status nor the helper takes it for a run."""
+        fake = dict(pid=99999, ppid=1, user=lfg.ROOT, ruid=self.uid + 7, age=5,
+                    cmd='%s -c : lfg-root %s 20 1 x %d x' % (lfg.SH, lfg.DEADLINE, lfg.MAX_HOURS * 3600))
+        with mock.patch.object(lfg, 'processes', return_value=[fake]):
+            self.assertEqual(lfg.helper_loops(self.uid), [])
+            self.assertEqual(lfg.status()['admin'], [])
+
+    def test_a_run_no_loop_looks_after_is_put_back_by_the_helper(self):
+        """Review: a restart (or killed loops) left the lock and lid sleep off. The helper puts them back."""
+        self.install()
+        for p in lfg.status()['admin']:
+            os.kill(p['pid'], signal.SIGKILL)  # the loops die, as in a restart
+        self.assertTrue(self.wait(lambda: self.read('sleepdisabled').strip() == '0'
+                                  and self.read('lock').strip() == 'immediate', 10))
+        self.no_more_asking()
+        self.assertEqual(self.lfg('1'), 0, self.out)  # a new run; then the Mac "restarts": helper and loops die
+        os.kill(int(self.read('daemon.pid')), signal.SIGKILL)
+        os.unlink(self.d + '/daemon.pid')
+        for p in lfg.status()['admin']:
+            os.kill(p['pid'], signal.SIGKILL)
+        self.assertEqual((self.read('sleepdisabled').strip(), self.read('lock').strip()), ('1', 'off'))
+        subprocess.run([lfg.LAUNCHCTL, 'bootstrap', 'system', self.f['plist']], check=True)  # launchd at boot
+        self.assertTrue(self.wait(lambda: self.read('sleepdisabled').strip() == '0'
+                                  and self.read('lock').strip() == 'immediate', 15))
+
+    def test_nobody_logged_in_lid_sleep_now_the_lock_once_he_is(self):
+        """Test Mac: before anyone logs in, macOS says 'immediate' whatever the lock is. The helper must not
+        believe it: lid sleep back at once, the lock only once he is logged in."""
+        self.install()
+        os.chmod(self.d + '/console', 0o644)
+        with mock.patch.object(lfg, 'CONSOLE', '/dev/null'):  # root's: "nobody logged in"
+            self.assertIsNone(lfg.his_lock(self.uid))
+        conf = json.load(open(self.d + '/conf.json'))
+        conf['CONSOLE'] = self.d + '/no-console'  # the helper too: nobody logged in
+        json.dump(conf, open(self.d + '/conf.json', 'w'))
+        os.kill(int(self.read('daemon.pid')), signal.SIGKILL)  # a restart: helper and loops gone
+        os.unlink(self.d + '/daemon.pid')
+        for p in lfg.status()['admin']:
+            os.kill(p['pid'], signal.SIGKILL)
+        subprocess.run([lfg.LAUNCHCTL, 'bootstrap', 'system', self.f['plist']], check=True)
+        self.assertTrue(self.wait(lambda: self.read('sleepdisabled').strip() == '0', 10))
+        time.sleep(2.5)
+        self.assertEqual(self.read('lock').strip(), 'off')  # not touched while nobody is logged in
+        self.write('no-console', '')  # he logs in
+        self.assertTrue(self.wait(lambda: self.read('lock').strip() == 'immediate', 10))
+
+    def test_the_lock_to_put_back_is_read_by_the_helper_not_told_by_the_asker(self):
+        """Review: an asker saying 'it was off' must not leave the lock off after the run."""
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        lfg.write_end(int(time.time()) + 3600)
+        self.assertTrue(lfg.ask_helper('on %d off' % (time.time() + 3600)).get('ok'))
+        self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertTrue(lfg.ask_helper('off').get('ok'))
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_a_failed_pmset_leaves_nothing_half_on(self):
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        self.write('fail_pmset', '1')
+        self.no_more_asking()
+        self.assertEqual(self.lfg('1'), 1, self.out)
+        self.back_as_before()
+
+    def test_the_helper_log_is_his_alone(self):
+        self.install()
+        st = os.lstat(self.f['log'])
+        self.assertEqual((stat.S_IMODE(st.st_mode), st.st_uid), (0o600, self.uid))
 
     def test_uninstall_takes_the_helper_and_the_password_away(self):
         self.install()

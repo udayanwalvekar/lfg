@@ -98,8 +98,8 @@ While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and
 - **Anyone who opens the lid gets in without a password while it's on.** Keep the laptop with you, or turn lfg off before you leave it somewhere.
 - Don't put the Mac in a bag while it's on: a closed laptop that stays awake gets hot.
 - No password after the first time, so an agent can run `lfg`, `lfg +3` or `lfg off` while you're away. That also means any program running as you can switch lfg on, which turns your screen lock off, for up to 2 years.
-- If the Mac restarts during a run, lid sleep stays off until you run `lfg off` (no password). `lfg status` tells you when that's the case.
-- Every step is written to `~/.lfg/log`, and the helper's to `/var/db/lfg/<your user id>.log`. Your password never is.
+- If the Mac restarts during a run, the run ends: lfg's helper puts your screen lock and lid sleep back by itself, within a minute of you logging in again.
+- Every step is written to `~/.lfg/log`, and the helper's to `/var/db/lfg/<your user id>.log` (only you can read it). Your password never is.
 
 ## Your password, once
 
@@ -112,7 +112,7 @@ macOS turns the screen lock on or off only with your login password, every time.
 - hands the password to macOS on a pipe, never on a command line, so it never shows up in `ps`;
 - isn't updated by lfg's daily update. lfg updates itself as before; the helper stays as it was put in.
 
-What it can't protect against: a program that already has admin rights (it could read the file, as it could read anything else), and a Mac without FileVault that someone takes apart (the file is on the disk; turn FileVault on). The password isn't sealed to the Secure Enclave: a root program on the same Mac could unseal it anyway, and it couldn't be tested yet.
+What it can't protect against: a program that already has admin rights (it could read the file, as it could read anything else); a backup app that runs as root, other than Time Machine (it may copy the file to its disk); and a Mac without FileVault that someone takes apart (the file is on the disk; turn FileVault on). The password isn't sealed to the Secure Enclave: a root program on the same Mac could unseal it anyway, and it couldn't be tested yet.
 
 | | lfg 1.1 | lfg 1.2 |
 |---|---|---|
