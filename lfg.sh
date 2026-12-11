@@ -59,22 +59,26 @@ hours, then put sleep and the screen lock back.
                  lfg update off stops that, lfg update on starts it again)
   lfg uninstall  remove lfg from this Mac
 
-Your Mac password is asked once, only to start or to stop. Extending needs no password, so an agent can
-extend it while you are away (`lfg +3`).
+Your Mac password is asked once in lfg's lifetime: the first time, and again only after you change it. lfg
+keeps it sealed on this Mac, readable only by a small helper that runs as root, so it can switch the screen
+lock for you. `lfg uninstall` takes the helper and the password away with the rest.
+Extending needs no password, so an agent can extend it while you are away (`lfg +3`).
 
 lfg updates itself, like Claude Code: about once a day, when you use it, it looks for a newer lfg in the
 background and installs it for next time. `lfg update off` turns that off, `lfg update on` back on.
 
 How it works: one time on disk (~/.lfg/until) says when it ends. Two small background loops read it every
-20 seconds: one (run as admin) turns lid sleep back on when the time has passed, the other keeps the Mac
-awake until then and, at the end, opens a Terminal window asking for the password to turn the screen lock
-back on. Extending = writing a later time; nothing is restarted.
+20 seconds: one (run as admin) turns the screen lock and lid sleep back on when the time has passed, the other
+keeps the Mac awake until then. The helper (a LaunchDaemon) takes requests only from your own account, over
+a socket only root can create, and only these: on until a time, off, keep a new password, remove itself.
+Extending = writing a later time; nothing is restarted.
 https://github.com/udayanwalvekar/lfg
 """
-import datetime, fcntl, getpass, os, pwd, re, select, shutil, signal, stat, subprocess, sys, tempfile, termios, time, tty
+import datetime, fcntl, getpass, json, os, plistlib, pwd, re, select, shutil, signal, socket, stat, struct, subprocess, sys
+import tempfile, termios, time, tty
 
 # Digits and dots only, and nothing after it on the line: older lfgs run the update and look for exactly this.
-VERSION = '1.1.1'
+VERSION = '1.2.0'
 REPO = 'udayanwalvekar/lfg'
 LATEST = 'https://raw.githubusercontent.com/%s/main/lfg.sh' % REPO
 CHECK_EVERY = 24 * 3600  # how often lfg looks for a newer lfg by itself
@@ -122,6 +126,23 @@ def relock(value):
     already checked to be one of those)."""
     return ('tell application "Terminal" to do script "echo; echo \'  lfg is over. Type your Mac password to turn '
             'the screen lock back on.\'; sysadminctl -screenLock %s -password -"' % value)
+
+# Started by the helper, as root, instead of ROOT_LOOP: the same marker and the same first five arguments (so
+# every lfg sees it and its limit), but at the end it runs the helper's end step, which puts the screen lock back
+# with the kept password FIRST and then lid sleep (a Mac whose lid is shut sleeps the moment lid sleep returns).
+# Args: $4 the root-owned Python, $6 the helper program (root-owned), $7 whose run it is (uid).
+HELPER_LOOP = ('f=$1; tick=$2; good=$3; py=$4; cap=$5; '
+               'while :; do ' + _READ + '/bin/sleep "$tick"; done; exec "$py" -I -S -B "$6" helper-end "$7"')
+# The keep-awake loop of a run the helper looks after: at a natural end the helper puts the lock back, so no
+# window; only if the lock is still off $9 seconds later (his Mac password changed during the run) does it open
+# the old Terminal window that asks for it. $10 = sysadminctl.
+# The look happens in a program of its own (exec: the run's mark is gone from ps), so a run that has ended is
+# never taken for one still on while it waits.
+USER_LOOP_HELPED = USER_LOOP.replace(
+    '[ "$e" -ne 0 ] && "$osa" -e "$7" -e "$8"',
+    '[ "$e" -ne 0 ] && exec /bin/sh -c \'/bin/sleep "$1"; case $("$2" -screenLock status 2>&1) in '
+    '*"screenLock is off"*) "$3" -e "$4" -e "$5";; esac\' lfg-relock-look "$9" "${10}" "$osa" "$7" "$8"')
+assert USER_LOOP_HELPED != USER_LOOP
 
 # ---- looks (same colours as ccd / ccdm) ------------------------------------------------------------------
 TEAL, SKY, AMBER = (45, 212, 191), (56, 189, 248), (251, 191, 36)
@@ -171,7 +192,7 @@ def line(pieces, out=None):
     out = out or sys.stdout
     if out.isatty():
         try:
-            cols = os.get_terminal_size(out.fileno()).columns
+            cols = os.get_terminal_size(out.fileno()).columns or 80  # 0 = a terminal with no size set (a script's)
         except OSError:
             cols = 80
         print(paint(pieces, cols), file=out, flush=True)
@@ -301,9 +322,10 @@ def sleep_disabled():
     return bool(m and m.group(1) == '1')
 
 
-def lock_setting():
-    """The screen lock now: 'off', 'immediate', a number of seconds (as text), or None if macOS didn't say."""
-    r = run([SYSADMINCTL, '-screenLock', 'status'])
+def lock_setting(cmd=None):
+    """The screen lock now: 'off', 'immediate', a number of seconds (as text), or None if macOS didn't say.
+    `cmd`: another way to ask (the helper asks as him, in his own login)."""
+    r = run(cmd or [SYSADMINCTL, '-screenLock', 'status'])
     text = r.stdout + r.stderr
     if 'screenLock is off' in text:
         return 'off'
@@ -392,12 +414,19 @@ class NoTerminal(Exception):
     pass
 
 
+def terminal():
+    """A terminal to ask in (not so for an agent, or a program started from a chat)."""
+    try:
+        os.close(os.open('/dev/tty', os.O_RDWR))
+        return True
+    except OSError:
+        return False
+
+
 def ask(prompt):
     """Read the password from the terminal itself, never from piped input. getpass puts echo back even on
     Ctrl-C."""
-    try:
-        os.close(os.open('/dev/tty', os.O_RDWR))
-    except OSError:
+    if not terminal():
         raise NoTerminal
     return getpass.getpass(prompt)
 
@@ -411,8 +440,8 @@ def is_admin():
 def password(why, more=''):
     """His Mac password, checked with sudo before anything changes. None if he gave up."""
     say('✦', why)
-    if more:
-        aside(more)
+    for text in more.split('\n') if more else []:
+        aside(text)
     for left in range(TRIES, 0, -1):
         pw = ask('     Mac password: ')
         if run([SUDO, '-S', '-p', '', '-k', '-v'], pw).returncode == 0:
@@ -430,6 +459,548 @@ def password(why, more=''):
                 style=colour(AMBER))
     say('!', 'Password not accepted', 'nothing changed', style=colour(AMBER))
     return None
+
+
+# ---- the helper: the Mac password once in lfg's lifetime --------------------------------------------------
+# A LaunchDaemon (root), one per person, put in with the password the first time lfg asks for it. It keeps that
+# password in a file only root can read, and switches lid sleep (pmset) and the screen lock when lfg asks over its
+# socket. The screen lock is switched by sysadminctl run AS HIM, in his own login (macOS ties it to that), with
+# the password on a pipe: never on a command line, in the environment or in a log. The helper runs only
+# root-owned code: a copy of this program in a root-only folder, on a Python whose every file only root can
+# change. It takes asks only from his own account (the socket's peer), and only these: hello, on until a time,
+# off, keep a new password, remove itself.
+HELPER_V = 1  # what the helper understands. A newer lfg that needs more puts in a newer helper (one password)
+HELPER_TOOLS, DAEMONS, KEPT = '/Library/PrivilegedHelperTools', '/Library/LaunchDaemons', '/var/db/lfg'
+LAUNCHCTL, TMUTIL = '/bin/launchctl', '/usr/bin/tmutil'
+PYTHONS = ('/Library/Developer/CommandLineTools/usr/bin/python3',  # Apple's Command Line Tools (root's)
+           '/Applications/Xcode.app/Contents/Developer/usr/bin/python3')
+ROOT_UID = 0
+HELPER_SOURCE = None  # what the helper is a copy of; None = this file (tests: a stand-in)
+HELPER_DEADLINE = None  # the end file the helper's loops read; None = the owner's ~/.lfg/until (tests: a stand-in)
+WRONG = 253  # sysadminctl's exit code for a wrong password (macOS 26.6). Exit 0 alone proves nothing: read it back
+KEEP_TRIES = 5  # wrong passwords the helper checks in 10 minutes, then it stops checking for a while
+HELPER = 'helper'  # "the helper does it": what get_admin() returns instead of a password
+KEEP_NOTE = "Once: lfg keeps it sealed on this Mac and won't ask again."
+WHY = {'password': 'Your Mac password changed since lfg kept it.',
+       'session': "Nobody is logged in at the Mac, so the screen lock can't be switched.",
+       'wait': 'Too many wrong passwords: try again in 10 minutes.'}
+
+
+def helper_label(uid):
+    return 'io.github.udayanwalvekar.lfg.%d' % uid
+
+
+def helper_files(uid):
+    """Where one person's helper lives. /var/db/lfg is root's (others may only pass through); his folder in it,
+    with the password, is root's alone; the socket is his to connect to, but only root can remove or replace it."""
+    label = helper_label(uid)
+    return dict(plist=os.path.join(DAEMONS, label + '.plist'), prog=os.path.join(HELPER_TOOLS, label),
+                sock=os.path.join(KEPT, '%d.sock' % uid), log=os.path.join(KEPT, '%d.log' % uid),
+                dir=os.path.join(KEPT, str(uid)))
+
+
+def root_only(path):
+    """`path` and every folder above it are root's, and writable by no one else."""
+    path = os.path.realpath(path)
+    while True:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if st.st_uid not in (0, ROOT_UID) or st.st_mode & 0o022:  # ROOT_UID: tests' stand-in for root
+            return False
+        if path == '/':
+            return True
+        path = os.path.dirname(path)
+
+
+def root_tree(top):
+    """`top`, everything in it and every folder above it: only root can change any of it."""
+    top = os.path.realpath(top)
+    if not root_only(top):
+        return False
+    for d, dirs, files in os.walk(top):
+        for name in dirs + files:
+            p = os.path.join(d, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                return False
+            if st.st_uid not in (0, ROOT_UID):
+                return False
+            if stat.S_ISLNK(st.st_mode):
+                real = os.path.realpath(p)
+                if not (real == top or real.startswith(top + '/')) and not root_only(real):
+                    return False
+            elif st.st_mode & 0o022:
+                return False
+    return True
+
+
+def trusted_python():
+    """A Python 3.9 or newer that only root can change, every file of it (a root program runs on it). None if
+    this Mac has none: then there is no helper and lfg asks for the password each time, as it used to."""
+    for c in PYTHONS:
+        real = os.path.realpath(c)
+        if not os.path.isfile(real) or not root_only(real):
+            continue
+        r = run([real, '-I', '-S', '-c', 'import sys; print(sys.version_info >= (3, 9)); print(sys.base_prefix)'],
+                timeout=20)
+        out = r.stdout.split('\n')
+        if r.returncode or len(out) < 2 or out[0] != 'True':
+            continue
+        top = re.sub(r'(\.framework)/Versions/[^/]+$', r'\1', os.path.realpath(out[1].strip()))
+        if root_tree(top) and (real == top or real.startswith(top + '/') or root_only(real)):
+            return real
+    return None
+
+
+def peer(conn):
+    """The account at the other end of a local socket (macOS: LOCAL_PEERCRED, a struct xucred)."""
+    version, uid = struct.unpack_from('=II', conn.getsockopt(0, 1, 76))  # SOL_LOCAL, LOCAL_PEERCRED
+    return uid if version == 0 else None
+
+
+# -- what runs as root --
+def hlog(uid, text):
+    """The helper's own log: root writes it, he can read it. Never the password."""
+    try:
+        fd = os.open(helper_files(uid)['log'], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, 'a') as f:
+            f.write('%s  %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), text))
+    except OSError:
+        pass
+
+
+def kept(uid, name):
+    """A file in his root-only folder, or None."""
+    try:
+        fd = os.open(os.path.join(helper_files(uid)['dir'], name), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as f:
+            return f.read(4096)
+    except OSError:
+        return None
+
+
+def keep(uid, name, text):
+    """Into his root-only folder, all at once, readable by root alone."""
+    d = helper_files(uid)['dir']
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.new-')  # 0600
+    with os.fdopen(fd, 'w') as f:
+        f.write(text)
+    os.replace(tmp, os.path.join(d, name))
+
+
+def as_him(uid, args):
+    """A command run as him, in his own login: the screen lock belongs to it."""
+    return [LAUNCHCTL, 'asuser', str(uid), SUDO, '-u', '#%d' % uid] + args
+
+
+def his_lock(uid):
+    return lock_setting(as_him(uid, [SYSADMINCTL, '-screenLock', 'status']))
+
+
+def set_his_lock(uid, want, pw):
+    """sysadminctl's exit code. The password goes in on a pipe; the command line says only '-'."""
+    return run(as_him(uid, [SYSADMINCTL, '-screenLock', want, '-password', '-']), pw).returncode
+
+
+def helper_deadline(uid):
+    return HELPER_DEADLINE or os.path.join(pwd.getpwuid(uid).pw_dir, '.lfg', 'until')
+
+
+def helper_loops(uid):
+    """His runs' admin loops (any lfg's: they all carry this mark)."""
+    mark = ' lfg-root %s ' % helper_deadline(uid)
+    return [p for p in processes() if p['user'] == ROOT and p['cmd'].startswith(SH + ' -c ') and mark in p['cmd']]
+
+
+class Held:
+    """One change at a time for one person: an ask and a loop's end step never cross."""
+
+    def __init__(self, uid):
+        self.path = os.path.join(helper_files(uid)['dir'], 'busy')
+
+    def __enter__(self):
+        self.f = open(self.path, 'a')
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def lock_word(v):
+    """A screen-lock value lfg may put back: off, immediate or seconds."""
+    return v if v in ('off', 'immediate') or (v.isdigit() and len(v) <= 6) else None
+
+
+def put_back(uid):
+    """The screen lock back as it was, FIRST, then lid sleep. -> (lock as it was?, why not)."""
+    was = lock_word((kept(uid, 'lock-before') or '').strip()) or 'immediate'
+    ok, why = True, ''
+    if was != 'off':
+        now = his_lock(uid)
+        if now in ('off', None):
+            pw = kept(uid, 'password')
+            code = set_his_lock(uid, was, pw) if pw else None
+            ok = his_lock(uid) not in ('off', None)
+            why = '' if ok else 'password' if code == WRONG or not pw else 'session' if now is None else 'failed'
+            hlog(uid, 'screen lock back to %s: %s' % (was, 'ok' if ok else '%s (exit %s)' % (why, code)))
+    r = run([PMSET, '-a', 'disablesleep', '0'])
+    hlog(uid, 'lid sleep back on: exit %d' % r.returncode)
+    return ok, why
+
+
+def helper_on(uid, end, was, kids):
+    """On until `end`: his admin loop (the helper's kind), the screen lock off, then lid sleep off. Anything that
+    fails leaves things as they were."""
+    now = time.time()
+    if not (end.isdigit() and len(end) <= 10 and now < int(end) <= now + MAX_HOURS * 3600 + 60 and lock_word(was)):
+        return dict(ok=False, why='bad')
+    pw = kept(uid, 'password')
+    if pw is None:
+        return dict(ok=False, why='password')
+    lock = his_lock(uid)
+    if lock is None:
+        return dict(ok=False, why='session')
+    keep(uid, 'lock-before', was)
+    mine = None
+    if not helper_loops(uid):  # first, so lid sleep is only switched off once something will switch it back on
+        mine = subprocess.Popen([SH, '-c', HELPER_LOOP, 'lfg-root', helper_deadline(uid), str(TICK), end,
+                                 sys.executable, str(MAX_HOURS * 3600), helper_files(uid)['prog'], str(uid)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True, close_fds=True, cwd='/')
+        kids.append(mine)
+    if lock != 'off':
+        code = set_his_lock(uid, 'off', pw)
+        if his_lock(uid) != 'off':
+            hlog(uid, 'screen lock would not go off: exit %d' % code)
+            if mine:
+                mine.kill()
+                mine.wait()
+            return dict(ok=False, why='password' if code == WRONG else 'failed')
+    r = run([PMSET, '-a', 'disablesleep', '1'])
+    hlog(uid, 'on until %s: screen lock off, lid sleep off (exit %d)' % (end, r.returncode))
+    return dict(ok=r.returncode == 0, why='' if r.returncode == 0 else 'failed')
+
+
+def helper_off(uid):
+    """Off now: his admin loops stopped, the screen lock back, then lid sleep."""
+    for p in helper_loops(uid):
+        try:
+            os.kill(p['pid'], signal.SIGTERM)
+        except OSError:
+            pass
+    ok, why = put_back(uid)
+    return dict(ok=ok, why=why)
+
+
+def helper_keep(uid, rest, wrong):
+    """A new password (he changed his Mac password). Kept only if macOS takes it: the screen lock set to what it
+    already is, which checks the password and changes nothing."""
+    now = time.time()
+    wrong[:] = [t for t in wrong if now - t < 600]
+    if len(wrong) >= KEEP_TRIES:
+        return dict(ok=False, why='wait')
+    pw = rest.split(b'\n', 1)[0].decode('utf-8')
+    if not pw or '\x00' in pw:
+        return dict(ok=False, why='wrong')
+    lock = his_lock(uid)
+    if lock is None:
+        return dict(ok=False, why='session')
+    code = set_his_lock(uid, lock, pw)
+    if code != 0 or his_lock(uid) != lock:
+        if code == WRONG:
+            wrong.append(now)
+        hlog(uid, 'a new password was not taken: exit %d' % code)
+        return dict(ok=False, why='wrong' if code == WRONG else 'failed')
+    keep(uid, 'password', pw)
+    hlog(uid, 'kept a new password')
+    return dict(ok=True)
+
+
+def remove_helper(uid):
+    f = helper_files(uid)
+    for k in ('plist', 'prog', 'sock', 'log'):
+        try:
+            os.unlink(f[k])
+        except OSError:
+            pass
+    shutil.rmtree(f['dir'], ignore_errors=True)
+    try:
+        os.rmdir(KEPT)  # only if no one else's helper is left in it
+    except OSError:
+        pass
+
+
+def helper_answer(conn, uid, kids, wrong):
+    """One ask -> its answer. Only from his own account, only the asks below, arguments checked to the letter."""
+    who = peer(conn)
+    if who != uid:
+        hlog(uid, 'refused an ask from uid %s' % who)
+        return dict(ok=False, why='not yours')
+    data = b''
+    while len(data) < 4096:
+        chunk = conn.recv(4096 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    head, _, rest = data.partition(b'\n')
+    words = head.decode('ascii', 'replace').split()
+    what = words[0] if words else ''
+    if what == 'hello':
+        return dict(ok=True, v=HELPER_V, version=VERSION, password=os.path.exists(os.path.join(
+            helper_files(uid)['dir'], 'password')))
+    with Held(uid):
+        if what == 'on' and len(words) == 3:
+            return helper_on(uid, words[1], words[2], kids)
+        if what == 'off' and len(words) == 1:
+            return helper_off(uid)
+        if what == 'keep' and len(words) == 1:
+            return helper_keep(uid, rest, wrong)
+        if what == 'remove' and len(words) == 1:
+            if helper_loops(uid):
+                return dict(ok=False, why='on')
+            remove_helper(uid)
+            hlog(uid, 'removed')
+            return dict(ok=True, bye=True)
+    return dict(ok=False, why='unknown')
+
+
+def helper(args):
+    """`helper <uid>`: the LaunchDaemon itself (launchd starts it as root, at boot and when it stops)."""
+    uid = int(args[0])
+    f = helper_files(uid)
+    pwd.getpwuid(uid)
+    os.umask(0o022)  # its log readable by him; the password file and the socket get their own modes
+    try:
+        os.unlink(f['sock'])
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(f['sock'])
+    os.chown(f['sock'], uid, -1)
+    os.chmod(f['sock'], 0o600)
+    srv.listen(8)
+    srv.settimeout(60)
+    hlog(uid, 'helper %s is up' % VERSION)
+    kids, wrong = [], []
+    while True:
+        kids[:] = [k for k in kids if k.poll() is None]  # loops it started that have ended: reaped
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        with conn:
+            try:
+                conn.settimeout(10)
+                reply = helper_answer(conn, uid, kids, wrong)
+            except Exception as e:  # one bad ask never stops the helper; never says more than what went wrong
+                hlog(uid, 'an ask failed: %s' % type(e).__name__)
+                reply = dict(ok=False, why='failed')
+            try:
+                conn.sendall((json.dumps(reply) + '\n').encode())
+            except OSError:
+                pass
+        if reply.get('bye'):
+            srv.close()
+            run([LAUNCHCTL, 'bootout', 'system/' + helper_label(uid)])  # ends this process
+            return 0  # bootout didn't: a clean exit is not restarted, and its file is gone at the next boot
+
+
+def helper_end(args):
+    """`helper-end <uid>`: a run's last step, run by its admin loop (root) when the end has passed."""
+    uid = int(args[0])
+    with Held(uid):
+        if helper_loops(uid):  # a newer run started while this one ended: it is in charge now
+            hlog(uid, 'a run ended while a newer one is on: nothing put back')
+            return 0
+        put_back(uid)
+    return 0
+
+
+def helper_install(args):
+    """`helper-install <uid>`: run by lfg through sudo, his password on stdin. Puts the helper in and keeps the
+    password, only if macOS takes it. Exit codes: 2 bad ask, 3 password not taken, 4 nobody logged in,
+    5 no Python only root can change, 6 a folder that isn't root's, 7 launchd said no."""
+    if os.getuid() != ROOT_UID or len(args) != 1 or not args[0].isdigit():
+        return 2
+    uid = int(args[0])
+    try:
+        pwd.getpwuid(uid)
+    except KeyError:
+        return 2
+    if uid == 0:
+        return 2
+    pw = ''
+    for _ in range(2):  # sudo may have read the first copy, or not (a sudo still remembered, Touch ID)
+        pw = sys.stdin.readline()[:1024].rstrip('\n')
+        if pw:
+            break
+    if not pw:
+        return 3
+    py = os.path.realpath(sys.executable)
+    if trusted_python() != py:
+        return 5
+    f = helper_files(uid)
+    for d, mode in ((KEPT, 0o711), (f['dir'], 0o700), (HELPER_TOOLS, 0o755)):
+        os.makedirs(d, exist_ok=True)
+        if d != HELPER_TOOLS:
+            os.chown(d, ROOT_UID, -1)
+            os.chmod(d, mode)
+        if not root_only(d):
+            return 6
+    lock = his_lock(uid)
+    if lock is None:
+        return 4
+    code = set_his_lock(uid, lock, pw)  # the same setting again: checks the password, changes nothing
+    if code != 0 or his_lock(uid) != lock:
+        return 3
+    keep(uid, 'password', pw)
+    run([TMUTIL, 'addexclusion', KEPT])  # never in a Time Machine backup
+    with open(HELPER_SOURCE or os.path.realpath(__file__), 'rb') as src:
+        body = src.read()
+    label = helper_label(uid)
+    plist = plistlib.dumps(dict(Label=label, ProgramArguments=[py, '-I', '-S', '-B', f['prog'], 'helper', str(uid)],
+                                RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False), AbandonProcessGroup=True))
+    for path, data in ((f['prog'], body), (f['plist'], plist)):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.lfg-')
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    run([LAUNCHCTL, 'bootout', 'system/' + label])  # an older helper of his, if any
+    for _ in range(10):
+        if run([LAUNCHCTL, 'bootstrap', 'system', f['plist']]).returncode == 0:
+            return 0
+        time.sleep(0.5)
+    return 7
+
+
+# -- what runs as him --
+def ask_helper(words, secret=None, timeout=60):
+    """One ask to his helper -> its answer, or None (no helper, or no answer). Asks only a helper in a folder
+    that is root's and that root is listening on: the password is never handed to anything else."""
+    f = helper_files(os.getuid())
+    try:
+        st = os.lstat(KEPT)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != ROOT_UID or st.st_mode & 0o022:
+            return None
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with c:
+            c.settimeout(timeout)
+            c.connect(f['sock'])
+            if peer(c) != ROOT_UID:
+                return None
+            c.sendall((words + '\n' + ('' if secret is None else secret + '\n')).encode())
+            c.shutdown(socket.SHUT_WR)
+            data = b''
+            while len(data) < 65536:
+                chunk = c.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        answer = json.loads(data.decode())
+        return answer if isinstance(answer, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def can_do(hello):
+    """A helper's hello says it can do the admin steps with no password now."""
+    return bool(hello and hello.get('ok') and hello.get('v', 0) >= HELPER_V and hello.get('password'))
+
+
+def helped():
+    """His helper is here and can do the admin steps with no password now."""
+    return can_do(ask_helper('hello', timeout=10))
+
+
+def helper_present():
+    f = helper_files(os.getuid())
+    return any(os.path.lexists(f[k]) for k in ('plist', 'prog', 'sock', 'dir'))
+
+
+def wait_until(test, secs):
+    stop = time.time() + secs
+    while time.time() < stop:
+        if test():
+            return True
+        time.sleep(0.25)
+    return test()
+
+
+def put_in_helper(pw, py):
+    """The first time lfg has his password: put the helper in with it. True when it answers."""
+    r = run([SUDO, '-S', '-p', '', py, '-I', '-S', '-B', HELPER_SOURCE or os.path.realpath(__file__),
+             'helper-install', str(os.getuid())], pw + '\n' + pw, timeout=120)
+    log('helper put in: exit %d' % r.returncode)
+    return r.returncode == 0 and wait_until(helped, 15)
+
+
+def get_admin(why, more=''):
+    """How the admin steps get done: HELPER (no password), his password (the old way), or None if he gave up.
+    The first time lfg asks, the helper goes in with that password, so it never asks again."""
+    hello = ask_helper('hello', timeout=10)
+    if can_do(hello):
+        return HELPER
+    if hello is None and os.path.exists(helper_files(os.getuid())['plist']) and wait_until(helped, 30):
+        return HELPER  # put in, but not answering yet: just after the Mac starts, it takes a few seconds
+    py = trusted_python()
+    pw = password(why, '\n'.join(t for t in (more, KEEP_NOTE if py else '') if t))
+    if pw is None or py is None:
+        if pw is not None:
+            log('no helper: this Mac has no Python only root can change (Apple Command Line Tools)')
+        return pw
+    if put_in_helper(pw, py):
+        say('✓', "lfg won't ask for your Mac password again", 'lfg uninstall takes it away')
+        return HELPER
+    if helper_present() and ask_helper('keep', secret=pw) and helped():  # a helper from before, lost its password
+        return HELPER
+    say('!', "lfg couldn't keep it, so it asks again next time", 'see ~/.lfg/log', style=colour(AMBER))
+    return pw
+
+
+def renew_password():
+    """The kept password stopped working (he changed his Mac password): ask once, keep the new one.
+    -> HELPER, his password (if the helper wouldn't keep it), or None."""
+    if not terminal():  # an agent, a chat: say it once, plainly
+        say('!', 'Your Mac password changed since lfg kept it', 'type lfg in Terminal once', style=colour(AMBER))
+        return None
+    pw = password('Your Mac password changed since lfg kept it', 'Type the new one once; lfg keeps it instead.')
+    if pw is None:
+        return None
+    r = ask_helper('keep', secret=pw) or {}
+    log('new password kept: %s' % ('yes' if r.get('ok') else r.get('why', 'no answer')))
+    if r.get('ok'):
+        say('✓', 'lfg keeps the new password', "it won't ask again")
+        return HELPER
+    return pw
+
+
+REMOVE_HELPER = ('"$1" bootout "system/$2" >/dev/null 2>&1; /bin/rm -f "$3" "$4" "$5" "$6"; /bin/rm -rf "$7"; '
+                 '/bin/rmdir "$8" >/dev/null 2>&1; exit 0')
+
+
+def remove_my_helper():
+    """Take his helper and the kept password away (uninstall). True when nothing of it is left. Asks the helper;
+    if it doesn't answer, the password, once, takes it out."""
+    r = ask_helper('remove') or {}
+    if r.get('why') == 'on':
+        return False
+    if wait_until(lambda: not helper_present(), 5 if r.get('ok') else 0):
+        log('helper removed')
+        return True
+    pw = password("Take lfg's helper out", 'It needs your Mac password this once.')
+    if pw is None:
+        return False
+    f, uid = helper_files(os.getuid()), os.getuid()
+    run([SUDO, '-S', '-p', '', SH, '-c', REMOVE_HELPER, 'lfg-remove', LAUNCHCTL, helper_label(uid), f['plist'],
+         f['prog'], f['sock'], f['log'], f['dir'], KEPT], pw)
+    del pw
+    gone = not helper_present()
+    log('helper removed with the password: %s' % gone)
+    return gone
 
 
 # ---- doing it --------------------------------------------------------------------------------------------
@@ -473,7 +1044,8 @@ def screen_lock(pw, want):
 
 
 def start(end, pw):
-    """Make lfg run until `end`. Reads the Mac afresh: what was on screen before the password may be stale.
+    """Make lfg run until `end`, with his password or (pw = HELPER) by his helper. Reads the Mac afresh: what was
+    on screen before the password may be stale.
     The admin loop comes first, so lid sleep is only switched off once something will switch it back on.
     Loops already running that can't follow an end this far ahead (started by an older lfg, whose limit was 72
     hours) are told to stop (0: no lock window) and new ones start; when the run began is kept.
@@ -500,22 +1072,32 @@ def start(end, pw):
     write_time(STARTED, int(began or time.time()))
     remember_lock(s['lock'])
     was = read_lock_before() or 'immediate'
-    if not s['admin']:
+    if pw == HELPER:
+        r = ask_helper('on %d %s' % (end, was)) or dict(why='no answer')
+        if not r.get('ok'):
+            log('the helper did not switch it on: %s' % r.get('why'))
+            new = status()
+            new['why'] = r.get('why')
+            return new
+    elif not s['admin']:
         subprocess.run([SUDO, '-S', '-p', '', '-b', SH, '-c', ROOT_LOOP, 'lfg-root', DEADLINE, str(TICK), str(end),
                         PMSET, str(MAX_HOURS * 3600)], input=pw + '\n', text=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, start_new_session=True, timeout=30)
         if not wait_for(lambda x: x['admin'])['admin']:
             log('admin loop did not start: nothing else changed')
             return status()
-    r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '1'], pw)
-    log('lid sleep off: exit %d' % r.returncode)
+    if pw != HELPER:
+        r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '1'], pw)
+        log('lid sleep off: exit %d' % r.returncode)
     if not s['awake']:
-        subprocess.Popen([SH, '-c', USER_LOOP, 'lfg-user', DEADLINE, str(TICK), str(end), CAFFEINATE,
-                          str(MAX_HOURS * 3600), NOTHING if was == 'off' else OSASCRIPT,
-                          'tell application "Terminal" to activate', relock(was)],
+        subprocess.Popen([SH, '-c', USER_LOOP_HELPED if pw == HELPER else USER_LOOP, 'lfg-user', DEADLINE, str(TICK),
+                          str(end), CAFFEINATE, str(MAX_HOURS * 3600), NOTHING if was == 'off' else OSASCRIPT,
+                          'tell application "Terminal" to activate', relock(was)]
+                         + ([str(TICK + 15), SYSADMINCTL] if pw == HELPER else []),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
-    screen_lock(pw, 'off')
+    if pw != HELPER:
+        screen_lock(pw, 'off')
     new = wait_for(lambda x: x['admin'] and x['awake'] and x['sleep_off'])
     log('loops: admin %s, awake %s, lid sleep off %s, screen lock off %s'
         % (bool(new['admin']), bool(new['awake']), new['sleep_off'], new['lock_off']))
@@ -524,6 +1106,12 @@ def start(end, pw):
 
 def turn_off(pw):
     write_end(0)  # the loops see 0 at their next look and end quietly (no lock window)
+    if pw == HELPER:  # it stops the admin loops and puts the lock back, then lid sleep
+        r = ask_helper('off') or dict(why='no answer')
+        log('off by the helper: %s' % ('done' if r.get('ok') else r.get('why')))
+        new = status()
+        new['why'] = r.get('why')
+        return new
     r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '0'], pw)
     log('off: lid sleep back on, exit %d' % r.returncode)
     was = read_lock_before() or 'immediate'  # no record: on is the safe side
@@ -538,7 +1126,8 @@ def choices(s):
     return [('add', 3, 'Add 3 hours', 'until ' + clock(base + 3 * 3600, s['now'])),
             ('add', 6, 'Add 6 hours', 'until ' + clock(base + 6 * 3600, s['now'])),
             ('custom', None, 'Custom…', 'type how many hours to add'),
-            ('off', 0, 'Turn it off now', 'sleep and screen lock come back · asks your password'),
+            ('off', 0, 'Turn it off now', 'sleep and screen lock come back · ' +
+             ('no password' if s.get('helped') else 'asks your password')),
             ('leave', 0, 'Leave it as it is', '')]
 
 
@@ -724,7 +1313,7 @@ def parse(args):
         return 'help', None
     if a in ('version', '--version', '-v'):
         return 'version', None
-    if a in ('update', 'uninstall', 'setup', 'installed'):
+    if a in ('update', 'uninstall', 'setup', 'installed', 'helper', 'helper-end', 'helper-install'):
         return a, None
     add = a.startswith('+')
     try:
@@ -749,6 +1338,8 @@ def report(new, verb, failed):
         finish_on(new, verb)
         return 0
     say('!', failed, style=colour(AMBER))
+    if new.get('why') in WHY:
+        aside(WHY[new['why']])
     describe(new)
     aside('What happened is in ~/.lfg/log')
     return 1
@@ -786,6 +1377,8 @@ def main(args=None):
     if what == 'version':
         print('lfg ' + VERSION)
         return 0
+    if what in ('helper', 'helper-end', 'helper-install'):  # the helper's own (as root; see helper_install)
+        return {'helper': helper, 'helper-end': helper_end, 'helper-install': helper_install}[what](args[1:])
     if what in ('update', 'uninstall', 'setup', 'installed'):
         return {'update': update, 'uninstall': uninstall, 'setup': setup, 'installed': setup}[what](args[1:])
     self_update()
@@ -795,7 +1388,8 @@ def main(args=None):
     try:
         return locked(lambda: act(what, hours, status()))
     except NoTerminal:
-        say('!', 'This needs your Mac password', 'run lfg in Terminal', style=colour(AMBER))
+        say('!', 'This needs your Mac password' + (' once' if trusted_python() else ''), 'run lfg in Terminal',
+            style=colour(AMBER))
         return 1
     except KeyboardInterrupt:  # only possible at the password or the list: changes are made with Ctrl-C held
         print()
@@ -884,11 +1478,12 @@ class Ask:
 IDLE = 60  # seconds a question waits for a key before it counts as skipped
 
 
-def offer(now):
-    """The welcome's question: (question, options)."""
+def offer(now, free=False):
+    """The welcome's question: (question, options). free: the helper is here, so no password."""
     end = now + DEFAULT_HOURS * 3600
     return ('Keep this Mac awake now?',
-            [('Switch it on for %d hours' % DEFAULT_HOURS, 'until %s · asks your password' % clock(end, now)),
+            [('Switch it on for %d hours' % DEFAULT_HOURS,
+              'until %s · %s' % (clock(end, now), 'no password' if free else 'asks your password')),
              ('Not now', 'type lfg any time')])
 
 
@@ -933,7 +1528,8 @@ def setup(args):
         print('\n'.join('  %-13s%s' % row for row in HOW_TO))
         print()
         print('\n'.join(HOW_TO_MORE))
-        print('Switching it on asks for your Mac password, so type lfg in Terminal.')
+        if not helped():
+            print('The first time, lfg asks for your Mac password, so type lfg in Terminal.')
         return 0
     teal, dim, amber = colour(TEAL), '2', colour(AMBER)
     try:
@@ -966,7 +1562,7 @@ def welcomed(q, teal, dim, amber):
             rows.append([('  ! ', amber), ('Typing lfg reaches something else here', ''), ('  · see below', dim)])
         q.say(rows + [[]])
         if s['kind'] == 'off' and not s['lock_left_off'] and not unreachable:
-            go = q.choose(*offer(s['now']))
+            go = q.choose(*offer(s['now'], helped()))
     finally:
         q.close()
     if go == 0:
@@ -1138,14 +1734,22 @@ def install_newest(args, quiet):
 
 
 def uninstall(args):
-    """`lfg uninstall`: remove the program, its command and ~/.lfg. Refused while a run is on, so nothing is
-    left with lid sleep off and no one to turn it back on."""
+    """`lfg uninstall`: remove the helper and the password it keeps, the program, its command and ~/.lfg.
+    Refused while a run is on, so nothing is left with lid sleep off and no one to turn it back on."""
     s = status()
     if s['kind'] in ('on', 'stuck') or s['admin'] or s['awake'] or s['lock_left_off']:
         why = 'lfg is on right now' if s['kind'] == 'on' or s['admin'] or s['awake'] else \
             'Lid sleep is still off' if s['kind'] == 'stuck' else 'The screen lock is still off from a run'
         say('!', why, 'lfg off puts it right · then lfg uninstall', style=colour(AMBER))
         return 1
+    if helper_present():  # the helper and the password it keeps go first: never a lfg-less helper left behind
+        try:
+            gone = remove_my_helper()
+        except NoTerminal:
+            gone = False
+        if not gone:
+            say('!', 'Nothing was removed', "lfg's helper is still here · try it in Terminal", style=colour(AMBER))
+            return 1
     for waited in range(90):  # an update that is running would put lfg back: wait for it, then keep new ones out
         if take_update_lock():
             break
@@ -1170,22 +1774,27 @@ def act(what, hours, s):
         if s['kind'] == 'off' and not s['lock_left_off']:
             describe(s)
             return 0
-        pw = password('Turn lfg off · sleep and your screen lock come back')
-        if pw is None:
+        via = get_admin('Turn lfg off · sleep and your screen lock come back')
+        if via is None:
             return 1
         with Busy():
-            new = turn_off(pw)
-        del pw
-        lock_bad = new['lock_off'] and (new['lock_was'] or 'immediate') != 'off'
-        if not new['sleep_off'] and not lock_bad:
+            new = turn_off(via)
+        if via == HELPER and new.get('why') == 'password' and lock_bad(new):
+            via = renew_password()  # lid sleep is back already; the lock needs the new password
+            if via is not None:
+                with Busy():
+                    new = turn_off(via)
+        del via
+        if not new['sleep_off'] and not lock_bad(new):
             say('✓', 'lfg is off · sleep and the screen lock are back as you had them')
             return 0
         left = [w for w, bad in (('lid sleep is still off', new['sleep_off']),
-                                 ('the screen lock is still off', lock_bad)) if bad]
+                                 ('the screen lock is still off', lock_bad(new))) if bad]
         say('!', 'Turned off, but ' + ' and '.join(left), 'see ~/.lfg/log', style=colour(AMBER))
         return 1
 
     if running and hours is None:  # plain `lfg` while it is on: say so, offer to extend or stop
+        s['helped'] = helped()
         choice = pick(s)
         if choice is None:
             describe(s)
@@ -1210,15 +1819,32 @@ def act(what, hours, s):
 
     hours = hours or DEFAULT_HOURS
     end = int(s['now'] + hours * 3600)
-    pw = password('lfg · keep the Mac awake with the lid shut until %s (%s)' % (clock(end, s['now']),
-                                                                              hours_words(hours)),
-                  'Lid sleep was left off by an earlier lfg; this sorts that out too.' if s['kind'] == 'stuck' else '')
-    if pw is None:
+    via = get_admin('lfg · keep the Mac awake with the lid shut until %s (%s)' % (clock(end, s['now']),
+                                                                                 hours_words(hours)),
+                    'Lid sleep was left off by an earlier lfg; this sorts that out too.' if s['kind'] == 'stuck' else '')
+    if via is None:
         return 1
+    return report(switch_on(end, via), 'On', 'Could not start lfg')
+
+
+def lock_bad(s):
+    """The screen lock is off, and it wasn't before lfg (no record: on is the safe side)."""
+    return s['lock_off'] and (s['lock_was'] or 'immediate') != 'off'
+
+
+def switch_on(end, via):
+    """start(), and if the helper's kept password no longer works (he changed his Mac password): ask once, keep
+    the new one, and try again."""
     with Busy():
-        new = start(end, pw)
-    del pw
-    return report(new, 'On', 'Could not start lfg')
+        new = start(end, via)
+    if via == HELPER and new.get('why') == 'password':
+        via = renew_password()
+        if via is None:
+            new['why'] = 'said'  # renew_password() said why
+        else:
+            with Busy():
+                new = start(end, via)
+    return new
 
 
 def grow(end):
@@ -1233,15 +1859,14 @@ def grow(end):
         # Its loops were started by an older lfg and would ignore an end this far ahead.
         why = 'It began under the old %d-hour limit: going further needs your password.' % (s['cap'] // 3600)
     else:
-        # Ending this very moment, or already ended: starting again needs the password.
+        # Ending this very moment, or already ended: starting again needs the password (or the helper).
         why = 'It was just ending, so this needs your password.' if s['kind'] == 'on' else \
             'It ended while you were choosing, so this starts it again.'
-    pw = password('Keep the Mac awake until %s' % clock(end, s['now']), why)
-    if pw is None:
+    via = get_admin('Keep the Mac awake until %s' % clock(end, s['now']), why)
+    if via is None:
         return 1
-    with Busy():
-        new = start(end, pw)
-    del pw
+    new = switch_on(end, via)
+    del via
     if new['kind'] == 'on' and new['until'] != end:
         say('!', 'Could not extend', 'still on until ' + clock(new['until'], new['now']), style=colour(AMBER))
         aside('What happened is in ~/.lfg/log')

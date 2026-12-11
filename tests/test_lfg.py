@@ -2,7 +2,8 @@
 """lfg tests. Everything that would touch the Mac (sudo, pmset, sysadminctl, caffeinate, osascript, ps, kill)
 (and id) is a stand-in script in a throwaway folder that only writes to a log. The tests refuse to run if any of them
 resolves to the real program. Run: python3 -I tests/test_lfg.py"""
-import io, os, pwd, re, select, shutil, signal, subprocess, sys, tempfile, termios, time, unittest, warnings
+import io, json, os, plistlib, pwd, re, select, shutil, signal, stat, subprocess, sys, tempfile, termios, time
+import unittest, warnings
 warnings.simplefilter('ignore', ResourceWarning)  # the background loops are meant to outlive lfg
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
@@ -15,10 +16,11 @@ PW = 'testpw'
 STUBS = {
     'sudo': r'''#!/bin/bash
 D="$LFG_TEST_DIR"
+if [ "$1" = "-u" ]; then echo "sudo-u $2 $3 $4 $5" >> "$D/calls.log"; shift 2; exec "$@"; fi  # root -> him: no password
 IFS= read -r pw || pw=""
 if [ "$1" != "-S" ] || [ "$2" != "-p" ]; then echo "BADARGS $*" >> "$D/calls.log"; exit 2; fi
 shift 3
-if [ "$pw" != "testpw" ]; then echo "sudo-refused $*" >> "$D/calls.log"; exit 1; fi
+if [ "$pw" != "$(cat "$D/macpw" 2>/dev/null || echo testpw)" ]; then echo "sudo-refused $*" >> "$D/calls.log"; exit 1; fi
 echo "sudo $*" >> "$D/calls.log"
 case "$1" in
   -k) exit 0;;
@@ -46,7 +48,7 @@ if [ "$2" = status ]; then
 fi
 IFS= read -r pw
 echo "sysadminctl $*" >> "$D/calls.log"
-[ "$pw" = testpw ] || exit 253
+[ "$pw" = "$(cat "$D/macpw" 2>/dev/null || echo testpw)" ] || exit 253
 echo "$2" > "$D/lock"
 ''',
     'caffeinate': r'''#!/bin/bash
@@ -69,11 +71,34 @@ exit 0
 echo "curl $*" >> "$LFG_TEST_DIR/calls.log"
 cat "$LFG_TEST_DIR/download" 2>/dev/null || { echo "curl: (6) Could not resolve host" >&2; exit 6; }
 ''',
+    # launchd: asuser runs the rest (as this user here); bootstrap starts the plist's program, bootout stops it.
+    'launchctl': r'''#!/bin/bash
+D="$LFG_TEST_DIR"
+echo "launchctl $1 $2 $3" >> "$D/calls.log"
+case "$1" in
+  asuser) shift 2; exec "$@";;
+  bootstrap)
+    [ -f "$D/daemon.pid" ] && kill -0 "$(cat "$D/daemon.pid")" 2>/dev/null && exit 37
+    /usr/bin/plutil -extract ProgramArguments json -o "$D/args.json" "$3" || exit 5
+    "$LFG_TEST_PY" -I -c 'import json, os, subprocess, sys; a = json.load(open(sys.argv[1])); p = subprocess.Popen(a, stdin=subprocess.DEVNULL, stdout=open(sys.argv[2], "a"), stderr=subprocess.STDOUT, start_new_session=True); open(sys.argv[3], "w").write(str(p.pid))' "$D/args.json" "$D/daemon.out" "$D/daemon.pid"
+    ;;
+  bootout) [ -f "$D/daemon.pid" ] || exit 3; p="$(cat "$D/daemon.pid")"; rm -f "$D/daemon.pid"; kill "$p" 2>/dev/null; exit 0;;
+esac
+exit 0
+''',
+    'tmutil': r'''#!/bin/bash
+echo "tmutil $*" >> "$LFG_TEST_DIR/calls.log"
+''',
     # The groups this user is in: an admin unless the test says otherwise.
     'id': r'''#!/bin/bash
 cat "$LFG_TEST_DIR/groups" 2>/dev/null || echo "staff everyone admin"
 ''',
 }
+
+
+SANDBOXED = ('SUDO', 'PMSET', 'SYSADMINCTL', 'CAFFEINATE', 'OSASCRIPT', 'PS', 'ID', 'CURL', 'STATE', 'DEADLINE', 'LOG',
+             'STARTED', 'LOCK_BEFORE', 'SHARE', 'HOME', 'LAUNCHCTL', 'TMUTIL', 'KEPT', 'HELPER_TOOLS', 'DAEMONS',
+             'HELPER_SOURCE', 'HELPER_DEADLINE')
 
 
 class Sandbox(unittest.TestCase):
@@ -84,7 +109,8 @@ class Sandbox(unittest.TestCase):
             with open('%s/bin/%s' % (self.d, name), 'w') as f:
                 f.write(body)
             os.chmod('%s/bin/%s' % (self.d, name), 0o755)
-        self.env = mock.patch.dict(os.environ, {'LFG_TEST_DIR': self.d, 'NO_COLOR': '1'})
+        self.env = mock.patch.dict(os.environ, {'LFG_TEST_DIR': self.d, 'NO_COLOR': '1',
+                                                'LFG_TEST_PY': os.path.realpath(sys.executable)})
         self.env.start()
         b = self.d + '/bin/'
         state = self.d + '/state'
@@ -93,12 +119,17 @@ class Sandbox(unittest.TestCase):
             OSASCRIPT=b + 'osascript', PS=b + 'ps', ID=b + 'id', ROOT=ME, TICK=1,
             STATE=state, DEADLINE=state + '/until', LOG=state + '/log', STARTED=state + '/started', LOCK_BEFORE=state + '/lock-before',
             CURL=b + 'curl',
-            SHARE=self.d + '/share', HOME=self.d + '/home')]
+            SHARE=self.d + '/share', HOME=self.d + '/home',
+            # The helper's places and programs (lfg 1.2.0): all in the sandbox; "root" is this user here.
+            LAUNCHCTL=b + 'launchctl', TMUTIL=b + 'tmutil', KEPT=self.d + '/kept', HELPER_TOOLS=self.d + '/tools',
+            DAEMONS=self.d + '/daemons', HELPER_SOURCE=self.d + '/driver.py', HELPER_DEADLINE=state + '/until',
+            PYTHONS=(), ROOT_UID=os.getuid()),
+            # No helper unless a test puts one in: the old way (a password each time) is what most tests check.
+            mock.patch.object(lfg, 'trusted_python', return_value=None)]
         for p in self.patches:
             p.start()
         # Fail closed: nothing below may run if a real program would be used.
-        for name in ('SUDO', 'PMSET', 'SYSADMINCTL', 'CAFFEINATE', 'OSASCRIPT', 'PS', 'ID', 'CURL', 'STATE', 'DEADLINE',
-                     'LOG', 'STARTED', 'LOCK_BEFORE', 'SHARE', 'HOME'):
+        for name in SANDBOXED:
             if not getattr(lfg, name).startswith(self.d + '/'):
                 raise SystemExit('refusing to run: %s is not the sandbox stand-in' % name)
         self.write('sleepdisabled', '0')
@@ -107,6 +138,9 @@ class Sandbox(unittest.TestCase):
         self.answers = []
         self.ask = mock.patch.object(lfg, 'ask', side_effect=self.fake_ask)
         self.ask.start()
+        self.tty = mock.patch.object(lfg, 'terminal', side_effect=lambda: not (self.answers and (
+            self.answers[0] is lfg.NoTerminal or isinstance(self.answers[0], lfg.NoTerminal))))
+        self.tty.start()
         self.menu = mock.patch.object(lfg, 'Menu', side_effect=OSError('no terminal in tests'))
         self.menu.start()
 
@@ -120,7 +154,7 @@ class Sandbox(unittest.TestCase):
                     os.kill(int(pid), signal.SIGKILL)
                 except OSError:
                     pass
-        for p in self.patches + [self.env, self.ask, self.menu]:
+        for p in self.patches + [self.env, self.ask, self.menu, self.tty]:
             p.stop()
         shutil.rmtree(self.d, ignore_errors=True)
 
@@ -654,6 +688,356 @@ class Stuck(Sandbox):
         self.assertIn('nothing will turn it back on', self.out)
         self.assertEqual(self.lfg('1'), 0, self.out)
         self.assertEqual(lfg.status()['kind'], 'on')
+
+
+DRIVER = r"""import json, os, sys
+from importlib.machinery import SourceFileLoader
+HERE = %r
+conf = json.load(open(HERE + '/conf.json'))
+lfg = SourceFileLoader('lfg', conf.pop('__lfg__')).load_module()
+for k, v in conf.items():
+    setattr(lfg, k, tuple(v) if k == 'PYTHONS' else v)
+for k in %r:  # fail closed, as the tests do: never a real program or place
+    if not str(getattr(lfg, k)).startswith(HERE + '/'):
+        raise SystemExit('driver: refusing, %%s is not in the sandbox' %% k)
+real = os.path.realpath(sys.executable)
+lfg.trusted_python = lambda: real
+sys.exit(lfg.main(sys.argv[1:]))
+"""
+
+
+class Helped(Sandbox):
+    """lfg 1.2.0: the Mac password once in lfg's lifetime. The helper runs here as this user (a stand-in for
+    root), started by the launchctl stand-in from the plist lfg wrote; every program it runs is a stand-in."""
+
+    def setUp(self):
+        super().setUp()
+        for d in ('tools', 'daemons'):
+            os.makedirs('%s/%s' % (self.d, d))
+        conf = {k: getattr(lfg, k) for k in SANDBOXED + ('ROOT', 'TICK', 'ROOT_UID')}
+        conf['PYTHONS'], conf['__lfg__'] = [], lfg.__file__
+        with open(self.d + '/conf.json', 'w') as f:
+            json.dump(conf, f)
+        self.write('driver.py', DRIVER % (self.d, SANDBOXED))
+        self.trusted = mock.patch.object(lfg, 'trusted_python', return_value=os.path.realpath(sys.executable))
+        self.trusted.start()
+        self.uid = os.getuid()
+        self.f = lfg.helper_files(self.uid)
+
+    def tearDown(self):
+        self.trusted.stop()
+        super().tearDown()
+
+    def install(self):
+        """The first start: one password, the helper goes in."""
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("won't ask for your Mac password again", self.out)
+        self.assertTrue(lfg.helped())
+        self.asked = []
+
+    def no_more_asking(self):
+        self.answers = [AssertionError('asked for a password')] * 5
+
+    def no_terminal(self):
+        self.answers = [lfg.NoTerminal] * 5
+
+    def back_as_before(self, lock='immediate'):
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), lfg.TICK + 8))
+        self.wait(lambda: self.read('sleepdisabled').strip() == '0', 3)  # the end step runs just after its loop
+        self.assertEqual(self.read('sleepdisabled').strip(), '0')
+        self.assertEqual(self.read('lock').strip(), lock)
+
+    def test_first_start_puts_the_helper_in_then_nothing_asks_again(self):
+        self.install()
+        s = lfg.status()
+        self.assertEqual((s['kind'], s['sleep_off'], s['lock_off']), ('on', True, True))
+        self.assertEqual(self.loops(), (1, 1))
+        self.assertIn('helper-end', s['admin'][0]['cmd'])  # the helper's own admin loop, seen by status()
+        self.assertEqual(s['cap'], lfg.MAX_HOURS * 3600)
+        self.no_more_asking()
+        end = lfg.read_end()
+        self.assertEqual(self.lfg('+1'), 0, self.out)
+        self.assertEqual(lfg.read_end(), end + 3600)
+        self.assertEqual(self.lfg('status'), 0)
+        self.assertIn('lfg is on', self.out)
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertIn('lfg is off', self.out)
+        self.back_as_before()
+        self.assertEqual(self.lfg('1'), 0, self.out)  # a new run, no password
+        self.assertEqual(lfg.status()['kind'], 'on')
+        self.assertEqual(self.asked, [])
+
+    def test_every_command_works_with_no_terminal(self):
+        """Alfred, from a chat: no terminal at all."""
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        self.no_terminal()
+        self.assertEqual(self.lfg(), 0, self.out)  # plain lfg: on for 3 hours
+        self.assertAlmostEqual(lfg.read_end(), time.time() + 3 * 3600, delta=5)
+        self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertEqual(self.lfg('6'), 0, self.out)
+        self.assertEqual(self.lfg('+2'), 0, self.out)
+        self.assertAlmostEqual(lfg.read_end(), time.time() + 8 * 3600, delta=5)
+        self.assertEqual(self.lfg(), 0, self.out)  # plain lfg while on, no terminal: says how it stands
+        self.assertIn('lfg is on', self.out)
+        self.assertEqual(self.lfg('status'), 0)
+        self.assertEqual(self.lfg('0'), 0, self.out)
+        self.back_as_before()
+        self.assertEqual(self.asked, [])
+
+    def test_the_list_says_off_needs_no_password(self):
+        self.install()
+        seen = []
+        with mock.patch.object(lfg, 'pick', side_effect=lambda s: seen.append(lfg.choices(s)) or lfg.choices(s)[3]):
+            self.assertEqual(self.lfg(), 0, self.out)
+        self.assertIn('no password', seen[0][3][3])
+        self.back_as_before()
+        self.assertEqual(self.asked, [])
+
+    def test_natural_end_puts_the_lock_back_before_lid_sleep_and_opens_no_window(self):
+        self.write('lock', '300')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)  # ~5 s
+        self.assertEqual(len(self.asked), 1)
+        self.back_as_before('300')
+        calls = self.calls()
+        relock = max(i for i, c in enumerate(calls) if c.startswith('sysadminctl -screenLock 300'))
+        sleep_on = max(i for i, c in enumerate(calls) if c.startswith('pmset disablesleep 0'))
+        self.assertLess(relock, sleep_on)  # a shut Mac sleeps the moment lid sleep returns: the lock first
+        time.sleep(lfg.TICK + 17)  # the keep-awake loop's look for a lock still off
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
+
+    def test_a_changed_mac_password_is_asked_once_then_never_again(self):
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        self.write('macpw', 'newpw')  # he changed his Mac password
+        self.no_terminal()
+        self.assertEqual(self.lfg('2'), 1, self.out)
+        self.assertIn('Your Mac password changed', self.out)
+        self.assertIn('Terminal', self.out)
+        self.back_as_before()  # nothing was left changed
+        self.asked, self.answers = [], ['newpw']
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn('lfg keeps the new password', self.out)
+        self.no_terminal()
+        self.asked = []
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        self.assertEqual(self.lfg('1'), 0, self.out)
+        self.assertEqual(self.asked, [])
+
+    def test_password_changed_during_a_run(self):
+        self.install()
+        self.write('macpw', 'newpw')
+        self.no_terminal()
+        self.assertEqual(self.lfg('off'), 1, self.out)  # lid sleep back; the lock needs the new password
+        self.assertIn('Your Mac password changed', self.out)
+        self.assertIn('the screen lock is still off', self.out)
+        self.assertEqual(self.read('sleepdisabled').strip(), '0')
+        self.lfg('status')
+        self.assertIn('screen lock is still off', self.out)
+        self.answers = ['newpw']
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_a_natural_end_after_a_password_change_opens_the_old_window(self):
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.write('macpw', 'newpw')
+        self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], lfg.TICK + 30))
+        self.assertIn('screenLock immediate -password', [c for c in self.calls() if c.startswith('osascript')][0])
+        self.assertEqual(self.read('sleepdisabled').strip(), '0')  # lid sleep came back regardless
+
+    def test_the_password_is_kept_only_in_the_root_only_file(self):
+        self.install()
+        argv = subprocess.run(['/bin/ps', '-axww', '-o', 'command='], capture_output=True, text=True).stdout
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertNotIn(PW, argv)
+        found = sorted(os.path.join(p, f) for p, _, fs in os.walk(self.d) for f in fs
+                       if f not in STUBS and os.path.isfile(os.path.join(p, f))
+                       and PW in open(os.path.join(p, f), errors='ignore').read())
+        self.assertEqual(found, [self.f['dir'] + '/password'])
+        mode = lambda p: stat.S_IMODE(os.lstat(p).st_mode)
+        self.assertEqual((mode(self.f['dir'] + '/password'), mode(self.f['dir']), mode(lfg.KEPT), mode(self.f['sock'])),
+                         (0o600, 0o700, 0o711, 0o600))
+        self.assertIn('tmutil addexclusion %s' % lfg.KEPT, self.calls())  # never in a Time Machine backup
+        plist = plistlib.load(open(self.f['plist'], 'rb'))
+        self.assertEqual(plist['ProgramArguments'][1:], ['-I', '-S', '-B', self.f['prog'], 'helper', str(self.uid)])
+        self.assertNotIn(PW, open(self.f['plist']).read())
+
+    def test_the_helper_answers_only_its_owner_and_only_its_asks(self):
+        self.install()
+        before = self.calls()
+        for ask in ('on 99999999999 immediate', 'on %d $(touch %s/pwned)' % (time.time() + 60, self.d),
+                    'on %d /bin/sh' % (time.time() + 60), 'on 1 immediate', 'run /bin/sh', 'keep', '', 'off now'):
+            r = lfg.ask_helper(ask)
+            self.assertFalse(r.get('ok'), ask)
+        self.assertFalse(os.path.exists(self.d + '/pwned'))
+        self.assertEqual(self.calls(), before + [c for c in self.calls()[len(before):] if 'status' in c or 'sudo-u' in c
+                                                 or c.startswith('launchctl asuser')])
+        conn = mock.Mock()
+        with mock.patch.object(lfg, 'peer', return_value=self.uid + 1):  # someone else's account
+            self.assertEqual(lfg.helper_answer(conn, self.uid, [], []), dict(ok=False, why='not yours'))
+        conn.recv.assert_not_called()
+        self.assertTrue(lfg.helped())
+
+    def test_wrong_passwords_are_checked_a_few_times_only(self):
+        self.install()
+        for _ in range(lfg.KEEP_TRIES):
+            self.assertEqual(lfg.ask_helper('keep', secret='guess').get('why'), 'wrong')
+        self.assertEqual(lfg.ask_helper('keep', secret=PW).get('why'), 'wait')
+
+    def test_a_helper_somewhere_not_roots_is_never_asked(self):
+        self.install()
+        os.chmod(lfg.KEPT, 0o777)  # anyone could have put a socket there
+        try:
+            self.assertIsNone(lfg.ask_helper('hello'))
+            self.assertFalse(lfg.helped())
+        finally:
+            os.chmod(lfg.KEPT, 0o711)
+
+    def test_the_helper_comes_back_after_a_restart(self):
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        os.kill(int(self.read('daemon.pid')), signal.SIGKILL)  # the Mac restarts...
+        os.unlink(self.d + '/daemon.pid')
+        self.assertTrue(self.wait(lambda: not lfg.helped(), 5))
+        subprocess.run([lfg.LAUNCHCTL, 'bootstrap', 'system', self.f['plist']], check=True)  # ...launchd at boot
+        self.assertTrue(self.wait(lfg.helped, 10))
+        self.no_terminal()
+        self.assertEqual(self.lfg('1'), 0, self.out)
+        self.assertEqual(self.asked, [])
+
+    def test_just_after_a_restart_lfg_waits_for_the_helper_instead_of_asking(self):
+        """Seen in the test Mac: lfg typed 7 s after boot reached the helper before it was up (~25 s)."""
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        os.kill(int(self.read('daemon.pid')), signal.SIGKILL)
+        os.unlink(self.d + '/daemon.pid')
+        self.assertTrue(self.wait(lambda: not lfg.helped(), 5))
+        later = subprocess.Popen(['/bin/sh', '-c', 'sleep 4; exec "$0" bootstrap system "$1"', lfg.LAUNCHCTL,
+                                  self.f['plist']])
+        self.no_terminal()
+        t = time.time()
+        self.assertEqual(self.lfg('1'), 0, self.out)
+        self.assertGreater(time.time() - t, 3)
+        self.assertEqual(self.asked, [])
+        later.wait()
+
+    def test_a_run_from_before_the_helper_is_turned_off_by_it(self):
+        with mock.patch.object(lfg, 'trusted_python', return_value=None):  # lfg 1.1: a run with the old loops
+            self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertNotIn('helper-end', lfg.status()['admin'][0]['cmd'])
+        self.asked = []
+        self.assertEqual(self.lfg('off'), 0, self.out)  # the password, once: the helper goes in and turns it off
+        self.assertEqual(len(self.asked), 1)
+        self.back_as_before()
+        time.sleep(1.5)
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
+        self.no_more_asking()
+        self.assertEqual(self.lfg('1'), 0, self.out)
+
+    def test_uninstall_takes_the_helper_and_the_password_away(self):
+        self.install()
+        self.assertEqual(self.lfg('uninstall'), 1, self.out)  # refused while on, as before
+        self.assertTrue(lfg.helped())
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        self.no_terminal()
+        self.assertEqual(self.lfg('uninstall'), 0, self.out)
+        for k in ('plist', 'prog', 'sock', 'log', 'dir'):
+            self.assertFalse(os.path.lexists(self.f[k]), k)
+        self.assertFalse(os.path.exists(lfg.KEPT))
+        self.assertTrue(self.wait(lambda: not os.path.exists(self.d + '/daemon.pid'), 5))  # it took itself out
+        self.assertEqual(self.asked, [])
+
+    def test_uninstall_with_a_helper_that_does_not_answer_asks_once(self):
+        self.install()
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.back_as_before()
+        os.kill(int(self.read('daemon.pid')), signal.SIGKILL)
+        self.assertTrue(self.wait(lambda: not lfg.helped(), 5))
+        self.assertEqual(self.lfg('uninstall'), 0, self.out)
+        self.assertEqual(len(self.asked), 1)
+        self.assertFalse(lfg.helper_present())
+
+    def test_no_python_only_root_can_change_keeps_the_old_way(self):
+        with mock.patch.object(lfg, 'trusted_python', return_value=None):
+            self.assertEqual(self.lfg('2'), 0, self.out)
+            self.assertNotIn('keeps it', self.out)
+            self.assertFalse(lfg.helper_present())
+            self.assertEqual(self.lfg('off'), 0, self.out)
+            self.assertEqual(len(self.asked), 2)
+
+    def test_new_lines_fit_80_columns(self):
+        texts = [' ' * 5 + lfg.KEEP_NOTE] + [' ' * 5 + w for w in lfg.WHY.values()]
+        texts += ["  ✓  lfg won't ask for your Mac password again  ·  lfg uninstall takes it away",
+                  "  !  lfg couldn't keep it, so it asks again next time  ·  see ~/.lfg/log",
+                  '  ✦  Your Mac password changed since lfg kept it',
+                  '     Type the new one once; lfg keeps it instead.',
+                  '  !  Your Mac password changed since lfg kept it  ·  type lfg in Terminal once',
+                  "  !  Nothing was removed  ·  lfg's helper is still here · try it in Terminal",
+                  '  ✓  lfg keeps the new password  ·  it won\'t ask again']
+        for t in texts:
+            self.assertLess(len(t), 80, t)
+        for t in texts:
+            self.assertIn(t.split('  ·  ')[0].strip(' ✓!✦'), open(lfg.__file__).read().replace("\\'", "'"))
+
+
+class Trust(unittest.TestCase):
+    """What the helper may run on: nothing anyone but root could change."""
+
+    def test_root_tree(self):
+        d = os.path.realpath(tempfile.mkdtemp(prefix='lfgtrust-'))
+        try:
+            os.makedirs(d + '/fw/Versions/3.9/bin')
+            open(d + '/fw/Versions/3.9/bin/python3', 'w').close()
+            os.symlink('Versions/3.9', d + '/fw/Current')
+            for p, _, fs in os.walk(d):
+                os.chmod(p, 0o755)
+            with mock.patch.object(lfg, 'ROOT_UID', os.getuid()):
+                ok = all(not (os.lstat(a).st_mode & 0o022) for a in ('/', os.path.dirname(d)))
+                if not ok:
+                    self.skipTest('a folder above the temp folder is group-writable here')
+                self.assertTrue(lfg.root_tree(d + '/fw'))
+                os.chmod(d + '/fw/Versions/3.9/bin/python3', 0o664)
+                self.assertFalse(lfg.root_tree(d + '/fw'))  # a file others may change
+                os.chmod(d + '/fw/Versions/3.9/bin/python3', 0o644)
+                os.symlink('/tmp', d + '/fw/out')
+                self.assertFalse(lfg.root_tree(d + '/fw'))  # a link out to a place anyone may change
+                os.unlink(d + '/fw/out')
+                os.chmod(d + '/fw', 0o775)
+                self.assertFalse(lfg.root_only(d + '/fw/Versions/3.9/bin/python3'))  # a folder above it
+            self.assertFalse(lfg.root_tree(d + '/fw'))  # not root's at all
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_real_python_is_judged_as_expected(self):
+        """Read-only look at this Mac's own Command Line Tools Python (nothing is run as root)."""
+        clt = '/Library/Developer/CommandLineTools/usr/bin/python3'
+        if not os.path.exists(clt):
+            self.skipTest('no Command Line Tools here')
+        with mock.patch.object(lfg, 'PYTHONS', (clt,)):
+            self.assertEqual(lfg.trusted_python(), os.path.realpath(clt))
+        with mock.patch.object(lfg, 'PYTHONS', (os.path.realpath(sys.executable),)):
+            if not lfg.root_only(os.path.realpath(sys.executable)):
+                self.assertIsNone(lfg.trusted_python())  # e.g. Homebrew's: he could change it
+
+    def test_the_install_refuses_anyone_but_root(self):
+        with mock.patch.object(lfg, 'ROOT_UID', 0):
+            if os.getuid() != 0:
+                self.assertEqual(lfg.helper_install([str(os.getuid())]), 2)
+
+    def test_the_loops_are_one_line_and_keep_the_marks_older_lfgs_read(self):
+        for loop in (lfg.HELPER_LOOP, lfg.USER_LOOP_HELPED):
+            self.assertNotIn('\n', loop)
+            self.assertNotIn('grep', loop)
+        self.assertIn('cap=$5', lfg.HELPER_LOOP)
+        self.assertIn('cap=$5', lfg.USER_LOOP_HELPED)
 
 
 class TTY(io.StringIO):
