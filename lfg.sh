@@ -74,7 +74,7 @@ https://github.com/udayanwalvekar/lfg
 import datetime, fcntl, getpass, os, pwd, re, select, shutil, signal, stat, subprocess, sys, tempfile, termios, time, tty
 
 # Digits and dots only, and nothing after it on the line: older lfgs run the update and look for exactly this.
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 REPO = 'udayanwalvekar/lfg'
 LATEST = 'https://raw.githubusercontent.com/%s/main/lfg.sh' % REPO
 CHECK_EVERY = 24 * 3600  # how often lfg looks for a newer lfg by itself
@@ -92,7 +92,9 @@ CURL, NOTHING = '/usr/bin/curl', '/usr/bin/true'
 ROOT = 'root'  # the user the admin loop runs as
 TICK = 20  # seconds between the loops' looks at the end time
 DEFAULT_HOURS = 3
-MAX_HOURS = 72  # an end further away than this is refused here and ignored by the loops (a typo, not a wish)
+MAX_HOURS = 2 * 365 * 24  # 2 years. An end further away is refused here and ignored by the loops (a typo, not a wish)
+MAX_WORDS = '2 years'
+OLD_CAP = 72 * 3600  # the furthest end that loops started by lfg 1.1.0 and older take (their own copy of the limit)
 TRIES = 3
 
 # The two loops, each ONE line (ps prints a command on one line; a newline inside would break reading it back).
@@ -187,26 +189,36 @@ def aside(text, out=None):
     line([('     ' + text, '2')], out)
 
 
+def day(t, today):
+    """A day a week or more away: ' 9 Jan', or ' 9 Jan 2028' in another year (a weekday alone would be wrong)."""
+    return ' %d %s' % (t.day, t.strftime('%b')) + ('' if t.year == today.year else ' %d' % t.year)
+
+
 def clock(epoch, now=None):
-    """'00:30', '12:14 tomorrow', '12:14 Tue'."""
+    """'00:30', '12:14 tomorrow', '12:14 Tue', '12:14 9 Jan'."""
     now = now or time.time()
     t, today = datetime.datetime.fromtimestamp(epoch), datetime.datetime.fromtimestamp(now).date()
     days = (t.date() - today).days
-    return t.strftime('%H:%M') + ('' if days <= 0 else ' tomorrow' if days == 1 else t.strftime(' %a'))
+    return t.strftime('%H:%M') + ('' if days <= 0 else ' tomorrow' if days == 1 else
+                                  t.strftime(' %a') if days < 7 else day(t, today))
 
 
 def span(secs):
+    """'45m', '69h 16m'; from 72 hours on, days: '29d 4h'."""
     m = max(0, round(secs / 60))
     h, m = divmod(m, 60)
+    if h >= 72:
+        return '%dd %dh' % divmod(h, 24)
     return '%dh %02dm' % (h, m) if h else '%dm' % m
 
 
 def since(epoch, now=None):
-    """'21:14' today, '21:14 yesterday', '21:14 Sat'."""
+    """'21:14' today, '21:14 yesterday', '21:14 Sat', '21:14 9 Jan'."""
     now = now or time.time()
     t, today = datetime.datetime.fromtimestamp(epoch), datetime.datetime.fromtimestamp(now).date()
     days = (today - t.date()).days
-    return t.strftime('%H:%M') + ('' if days <= 0 else ' yesterday' if days == 1 else t.strftime(' %a'))
+    return t.strftime('%H:%M') + ('' if days <= 0 else ' yesterday' if days == 1 else
+                                  t.strftime(' %a') if days < 7 else day(t, today))
 
 
 def hours_words(h):
@@ -322,6 +334,16 @@ def remember_lock(now):
     write_text(LOCK_BEFORE, now)
 
 
+def loop_cap(p, name):
+    """The furthest end (seconds from now) a running loop takes: its 4th argument after the end file (tick, end,
+    program, limit). Unreadable = the old 72 hours, the careful side."""
+    rest = p['cmd'].split(' %s %s ' % (name, DEADLINE), 1)[-1].split()
+    try:
+        return int(rest[3])
+    except (IndexError, ValueError):
+        return OLD_CAP
+
+
 def status():
     """Everything lfg needs to know, read from the Mac itself (live processes + the lid-sleep setting)."""
     now, me = time.time(), pwd.getpwuid(os.getuid()).pw_name
@@ -334,6 +356,9 @@ def status():
     # Off because of lfg (it was on before a run), not because that is how he keeps it.
     s['lock_left_off'] = s['lock_off'] and s['lock_was'] not in (None, 'off')
     s['started'] = None
+    # How far ahead the running loops follow the end: each was given its own copy of the limit when it started.
+    s['cap'] = min([loop_cap(p, 'lfg-root') for p in s['admin']] + [loop_cap(p, 'lfg-user') for p in s['awake']],
+                   default=None)
     if s['admin'] and s['end'] and s['end'] > now:
         s['kind'], s['until'] = 'on', s['end']
         first = read_time(STARTED)
@@ -447,19 +472,29 @@ def screen_lock(pw, want):
     return done()
 
 
-def start(end, pw):
+def start(end, pw, carry=None):
     """Make lfg run until `end`. Reads the Mac afresh: what was on screen before the password may be stale.
     The admin loop comes first, so lid sleep is only switched off once something will switch it back on.
+    carry: the status of a run going now whose loops can't follow an end this far ahead (started by an older
+    lfg). Its loops are told to stop (0: no lock window) and new ones start; when the run began is kept.
     Returns the status afterwards; the caller reports from that, never from what it hoped."""
+    if carry:
+        write_end(0)
+        log('loops follow at most %dh ahead: new ones for %s' % (carry['cap'] // 3600, clock(end)))
     s = status()
     if (s['admin'] or s['awake']) and s['kind'] != 'on':
         # Loops whose end has passed (or that were told to stop) are about to finish and put sleep back.
         # Let them go first, so their "sleep back on" cannot land after this run's "sleep off".
         s = wait_for(lambda x: not x['admin'] and not x['awake'], TICK + 10)
+    if carry and (s['admin'] or s['awake']):  # the old loops did not stop: leave that run exactly as it was
+        write_end(carry['until'])
+        log('old loops did not stop: run left until %s' % clock(carry['until']))
+        return status()
     write_end(end)
     log('end set to %s' % clock(end))
     # When this run began: carried over from a run already going, else now.
-    write_time(STARTED, int(s['started'] if s['kind'] == 'on' and s['started'] else time.time()))
+    began = carry['started'] if carry else s['started'] if s['kind'] == 'on' else None
+    write_time(STARTED, int(began or time.time()))
     remember_lock(s['lock'])
     was = read_lock_before() or 'immediate'
     if not s['admin']:
@@ -529,7 +564,7 @@ def custom_hours(s, typed):
     if not 0 < h:
         return None, 'more than 0'
     if h > room:
-        return None, 'at most %g more (lfg runs up to %d hours ahead)' % (int(room * 10) / 10, MAX_HOURS)
+        return None, 'at most %g more (lfg runs up to %s ahead)' % (int(room * 10) / 10, MAX_WORDS)
     return h, ''
 
 
@@ -740,8 +775,8 @@ def main(args=None):
         print(__doc__.strip().split('\n\nYour Mac')[0])
         return 0
     if what == 'bad':
-        say('!', 'lfg takes a number of hours (up to %d), +hours, off or status' % MAX_HOURS, 'e.g. lfg 6',
-            style=colour(AMBER))
+        say('!', 'lfg takes a number of hours, +hours, off or status', 'e.g. lfg 6', style=colour(AMBER))
+        aside('Up to %d hours (%s)' % (MAX_HOURS, MAX_WORDS))
         return 2
     if what == 'version':
         print('lfg ' + VERSION)
@@ -1184,11 +1219,26 @@ def act(what, hours, s):
 def grow(end):
     end = int(end)
     if end - time.time() > MAX_HOURS * 3600:
-        say('!', 'That is more than %d hours from now' % MAX_HOURS, 'nothing changed', style=colour(AMBER))
+        say('!', 'That is more than %s from now' % MAX_WORDS, 'nothing changed', style=colour(AMBER))
         return 2
     s = status()
     if s['kind'] == 'on' and s['until'] - time.time() > 5:
-        return extend(end)
+        if end - time.time() <= s['cap']:
+            return extend(end)
+        # Its loops were started by an older lfg and would ignore an end this far ahead.
+        pw = password('Keep the Mac awake until %s' % clock(end, s['now']),
+                      'It began under the old %d-hour limit: going further needs your password.'
+                      % (s['cap'] // 3600))
+        if pw is None:
+            return 1
+        with Busy():
+            new = start(end, pw, carry=s)
+        del pw
+        if new['kind'] == 'on' and new['until'] != end:
+            say('!', 'Could not extend', 'still on until ' + clock(new['until'], new['now']), style=colour(AMBER))
+            aside('What happened is in ~/.lfg/log')
+            return 1
+        return report(new, 'Extended', 'Could not extend')
     # Ending this very moment, or already ended: starting again needs the password.
     why = 'It was just ending, so this needs your password.' if s['kind'] == 'on' else \
         'It ended while you were choosing, so this starts it again.'

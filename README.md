@@ -95,7 +95,7 @@ While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and
 
 - **Anyone who opens the lid gets in without a password while it's on.** Keep the laptop with you, or turn lfg off before you leave it somewhere.
 - Don't put the Mac in a bag while it's on: a closed laptop that stays awake gets hot.
-- Adding time needs no password, so an agent can run `lfg +3` while you're away. That also means any program on your Mac can push the end time out, up to 72 hours ahead.
+- Adding time needs no password, so an agent can run `lfg +3` while you're away. That also means any program on your Mac can push the end time out, up to 2 years ahead.
 - If the Mac restarts during a run, lid sleep stays off until you run `lfg off`. `lfg status` tells you when that's the case.
 - Every step is written to `~/.lfg/log`. Your password never is.
 
