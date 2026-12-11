@@ -241,9 +241,105 @@ class Start(Sandbox):
         self.assertIn(' ago', self.out)
 
     def test_over_the_cap_is_refused(self):
-        self.lfg('70')
+        self.lfg(str(lfg.MAX_HOURS - 2))
         end = lfg.read_end()
         self.assertEqual(self.lfg('+5'), 2)
+        self.assertEqual(lfg.read_end(), end)
+        self.assertIn('more than 2 years', self.out)
+        self.assertEqual(self.lfg(str(lfg.MAX_HOURS + 1)), 2)
+        self.assertEqual(lfg.read_end(), end)
+
+
+class Long(Sandbox):
+    """Up to 2 years ahead (his ask, 11 Dec 2026). Loops started by lfg 1.1.0 or older follow only 72 hours."""
+
+    def test_past_72_hours_needs_no_password_and_the_loops_follow(self):
+        self.lfg('0.003')  # ~11 s
+        first = lfg.read_end()
+        self.answers = [AssertionError('asked for a password')]
+        self.assertEqual(self.lfg('+100'), 0, self.out)
+        self.assertEqual(lfg.read_end(), first + 100 * 3600)
+        self.assertEqual(lfg.status()['cap'], lfg.MAX_HOURS * 3600)
+        self.assertIn('4d 4h left', self.out)
+        self.wait(lambda: time.time() > first + 3, 20)
+        self.assertEqual(self.loops(), (1, 1))  # the first end passed and nothing stopped
+        self.assertFalse([c for c in self.calls() if c.startswith('pmset disablesleep 0')], self.calls())
+        self.assertEqual(self.read('sleepdisabled').strip(), '1')
+
+    def older_run(self, hours='2'):
+        with mock.patch.object(lfg, 'MAX_HOURS', 72):  # loops as lfg 1.1.0 started them
+            self.lfg(hours)
+        s = lfg.status()
+        self.assertEqual(s['cap'], 72 * 3600)
+        return s
+
+    def test_an_older_run_is_carried_past_72_hours_with_one_password(self):
+        t = int(time.time())
+        before = self.older_run()
+        end = lfg.read_end()
+        self.asked = []
+        self.assertEqual(self.lfg('+100'), 0, self.out)
+        self.assertEqual(len(self.asked), 1)
+        s = lfg.status()
+        self.assertEqual(lfg.read_end(), end + 100 * 3600)
+        self.assertEqual(s['kind'], 'on')
+        self.assertEqual(s['cap'], lfg.MAX_HOURS * 3600)
+        self.assertEqual(self.loops(), (1, 1))
+        self.assertFalse({p['pid'] for p in before['admin'] + before['awake']} & {p['pid'] for p in s['admin'] + s['awake']})
+        self.assertEqual(self.read('sleepdisabled').strip(), '1')
+        self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertAlmostEqual(s['started'], t, delta=2)  # when the run began is kept
+        self.assertIn('Extended', self.out)
+        time.sleep(1.5)
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])  # the old loops opened no window
+        self.assertEqual(lfg.read_end(), end + 100 * 3600)
+        self.assertEqual(self.lfg('off'), 0, self.out)  # and it still turns off cleanly, lock back as it was
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 5))
+
+    def test_an_older_run_about_to_end_is_carried_not_claimed(self):
+        """Seconds left: grow takes the password path; the old loops must still be replaced, not trusted."""
+        self.older_run('0.001')  # ~3.6 s
+        first = lfg.read_end()
+        self.assertEqual(self.lfg('+100'), 0, self.out)
+        self.assertIn('Restarting it', self.out)
+        self.assertEqual(lfg.status()['cap'], lfg.MAX_HOURS * 3600)
+        self.wait(lambda: time.time() > first + 3, 15)
+        self.assertEqual(self.loops(), (1, 1))  # still on past the old end
+        self.assertEqual(self.read('sleepdisabled').strip(), '1')
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
+        self.assertEqual(lfg.status()['kind'], 'on')
+
+    def test_menu_columns_with_a_year(self):
+        now = 1_800_000_000
+        s = dict(now=now, until=now + 400 * 86400, started=now - 20 * 86400, kind='on')
+        f = '\n'.join(''.join(t for t, _ in l) for l in lfg.frame(s, lfg.choices(s), 0, 80))
+        self.assertRegex(f, r'Ends +\d\d:\d\d \d+ \w+ \d{4} {2,}\d+d \d+h left')
+        self.assertRegex(f, r'Started +\d\d:\d\d \d+ \w+ \d{4} {2,}20d 0h ago')  # last year: with the year
+
+    def test_an_older_run_within_72_hours_still_extends_with_no_password(self):
+        self.older_run()
+        end = lfg.read_end()
+        self.answers = [AssertionError('asked for a password')]
+        self.assertEqual(self.lfg('+50'), 0, self.out)
+        self.assertEqual(lfg.read_end(), end + 50 * 3600)
+
+    def test_no_password_leaves_an_older_run_as_it_was(self):
+        before = self.older_run()
+        end = lfg.read_end()
+        self.answers = [KeyboardInterrupt]
+        self.assertEqual(self.lfg('+100'), 130)
+        s = lfg.status()
+        self.assertEqual(lfg.read_end(), end)
+        self.assertEqual({p['pid'] for p in s['admin'] + s['awake']}, {p['pid'] for p in before['admin'] + before['awake']})
+        self.assertEqual(self.read('sleepdisabled').strip(), '1')
+
+    def test_old_loops_that_will_not_stop_leave_the_run_as_it_was(self):
+        before = self.older_run()
+        end = lfg.read_end()
+        with mock.patch.object(lfg, 'wait_for', side_effect=lambda test, secs=5: lfg.status()):
+            self.assertEqual(self.lfg('+100'), 1, self.out)
+        self.assertIn('Could not extend', self.out)
         self.assertEqual(lfg.read_end(), end)
 
 
@@ -283,7 +379,7 @@ class Ending(Sandbox):
     def test_bad_end_file_keeps_the_last_good_time(self):
         self.lfg('0.003')  # ~11 s: room for the 5 s of junk below on a busy Mac
         end = lfg.read_end()
-        for junk in ('abc\n', '', '99999999999\n', '%d\n' % (time.time() + 100 * 3600)):
+        for junk in ('abc\n', '', '99999999999\n', '%d\n' % (time.time() + (lfg.MAX_HOURS + 100) * 3600)):
             with open(lfg.DEADLINE, 'w') as f:
                 f.write(junk)
             time.sleep(1.2)
@@ -896,7 +992,9 @@ class Pieces(unittest.TestCase):
         self.assertEqual(P(['--version']), ('version', None))
         self.assertEqual(P(['update']), ('update', None))
         self.assertEqual(P(['uninstall']), ('uninstall', None))
-        for bad in (['-1'], ['73'], ['x'], ['nan'], ['inf'], ['+0']):
+        self.assertEqual(P(['73']), ('start', 73.0))
+        self.assertEqual(P(['17520']), ('start', 17520.0))
+        for bad in (['-1'], ['17521'], ['x'], ['nan'], ['inf'], ['+0']):
             self.assertEqual(P(bad)[0], 'bad', bad)
 
     def test_ps_time(self):
@@ -928,7 +1026,8 @@ class Pieces(unittest.TestCase):
         self.assertEqual(lfg.custom_hours(s, '4'), (4.0, ''))
         self.assertEqual(lfg.custom_hours(s, ''), (None, ''))
         self.assertIn('more than 0', lfg.custom_hours(s, '0')[1])
-        self.assertIn('at most 71', lfg.custom_hours(s, '80')[1])
+        self.assertEqual(lfg.custom_hours(s, '80'), (80.0, ''))
+        self.assertIn('at most 17519 more (lfg runs up to 2 years ahead)', lfg.custom_hours(s, '17520')[1])
         self.assertIn('number', lfg.custom_hours(s, '1.2.3')[1])
 
     def test_list_shows_where_the_run_stands(self):
@@ -953,6 +1052,14 @@ class Pieces(unittest.TestCase):
         self.assertEqual(lfg.clock(now + 3600, now), '22:00')
         self.assertEqual(lfg.clock(now + 15 * 3600, now), '12:00 tomorrow')
         self.assertEqual(lfg.clock(now + 40 * 3600, now), '13:00 Tue')
+        self.assertEqual(lfg.clock(now + 10 * 86400, now), '21:00 2 Dec')  # a week or more: the date
+        self.assertEqual(lfg.clock(now + 400 * 86400, now), '21:00 27 Dec 2027')  # another year: with it
+        self.assertEqual(lfg.since(now - 86400, now), '21:00 yesterday')
+        self.assertEqual(lfg.since(now - 10 * 86400, now), '21:00 12 Nov')
+        self.assertEqual(lfg.span(45 * 60), '45m')
+        self.assertEqual(lfg.span(69 * 3600 + 16 * 60), '69h 16m')
+        self.assertEqual(lfg.span(100 * 3600), '4d 4h')
+        self.assertEqual(lfg.span(lfg.MAX_HOURS * 3600), '730d 0h')
 
 
 if __name__ == '__main__':
