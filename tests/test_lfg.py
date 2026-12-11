@@ -297,6 +297,26 @@ class Long(Sandbox):
         self.assertEqual(self.read('lock').strip(), 'immediate')
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 5))
 
+    def test_an_older_run_about_to_end_is_carried_not_claimed(self):
+        """Seconds left: grow takes the password path; the old loops must still be replaced, not trusted."""
+        self.older_run('0.001')  # ~3.6 s
+        first = lfg.read_end()
+        self.assertEqual(self.lfg('+100'), 0, self.out)
+        self.assertIn('Restarting it', self.out)
+        self.assertEqual(lfg.status()['cap'], lfg.MAX_HOURS * 3600)
+        self.wait(lambda: time.time() > first + 3, 15)
+        self.assertEqual(self.loops(), (1, 1))  # still on past the old end
+        self.assertEqual(self.read('sleepdisabled').strip(), '1')
+        self.assertFalse([c for c in self.calls() if c.startswith('osascript')])
+        self.assertEqual(lfg.status()['kind'], 'on')
+
+    def test_menu_columns_with_a_year(self):
+        now = 1_800_000_000
+        s = dict(now=now, until=now + 400 * 86400, started=now - 20 * 86400, kind='on')
+        f = '\n'.join(''.join(t for t, _ in l) for l in lfg.frame(s, lfg.choices(s), 0, 80))
+        self.assertRegex(f, r'Ends +\d\d:\d\d \d+ \w+ \d{4} {2,}\d+d \d+h left')
+        self.assertRegex(f, r'Started +\d\d:\d\d \d+ \w+ \d{4} {2,}20d 0h ago')  # last year: with the year
+
     def test_an_older_run_within_72_hours_still_extends_with_no_password(self):
         self.older_run()
         end = lfg.read_end()

@@ -426,28 +426,31 @@ def screen_lock(pw, want):
     return done()
 
 
-def start(end, pw, carry=None):
+def start(end, pw):
     """Make lfg run until `end`. Reads the Mac afresh: what was on screen before the password may be stale.
     The admin loop comes first, so lid sleep is only switched off once something will switch it back on.
-    carry: the status of a run going now whose loops can't follow an end this far ahead (started by an older
-    lfg). Its loops are told to stop (0: no lock window) and new ones start; when the run began is kept.
+    Loops already running that can't follow an end this far ahead (started by an older lfg, whose limit was 72
+    hours) are told to stop (0: no lock window) and new ones start; when the run began is kept.
     Returns the status afterwards; the caller reports from that, never from what it hoped."""
-    if carry:
+    s, carry = status(), None
+    if (s['admin'] or s['awake']) and end - time.time() > s['cap']:
+        carry = s
+        say('✦', 'Restarting it so it can go up to %s ahead' % MAX_WORDS, 'up to 30 seconds')
         write_end(0)
-        log('loops follow at most %dh ahead: new ones for %s' % (carry['cap'] // 3600, clock(end)))
-    s = status()
+        log('loops follow at most %dh ahead: new ones for %s' % (s['cap'] // 3600, clock(end)))
+        s = status()
     if (s['admin'] or s['awake']) and s['kind'] != 'on':
         # Loops whose end has passed (or that were told to stop) are about to finish and put sleep back.
         # Let them go first, so their "sleep back on" cannot land after this run's "sleep off".
         s = wait_for(lambda x: not x['admin'] and not x['awake'], TICK + 10)
     if carry and (s['admin'] or s['awake']):  # the old loops did not stop: leave that run exactly as it was
-        write_end(carry['until'])
-        log('old loops did not stop: run left until %s' % clock(carry['until']))
+        write_end(carry['end'] or 0)
+        log('old loops did not stop: end file put back')
         return status()
     write_end(end)
     log('end set to %s' % clock(end))
     # When this run began: carried over from a run already going, else now.
-    began = carry['started'] if carry else s['started'] if s['kind'] == 'on' else None
+    began = (carry or s)['started'] if (carry or s)['kind'] == 'on' else None
     write_time(STARTED, int(began or time.time()))
     remember_lock(s['lock'])
     was = read_lock_before() or 'immediate'
@@ -540,9 +543,11 @@ def head(s, cols):
     teal = colour(TEAL)
     left, gone = s['until'] - s['now'], s['now'] - s['started']
     width = max(10, min(40, cols - 18))
+    began, ends = since(s['started'], s['now']), clock(s['until'], s['now'])
+    w = max(16, len(began) + 2, len(ends) + 2)  # a date with its year is 17
     rows = [[], [('  ✦  ', teal), ('lfg is on', '1')], [],
-            [('     Started  ', '2'), ('%-16s' % since(s['started'], s['now']), ''), (span(gone) + ' ago', '2')],
-            [('     Ends     ', '2'), ('%-16s' % clock(s['until'], s['now']), ''), (span(left) + ' left', teal + ';1')],
+            [('     Started  ', '2'), (began.ljust(w), ''), (span(gone) + ' ago', '2')],
+            [('     Ends     ', '2'), (ends.ljust(w), ''), (span(left) + ' left', teal + ';1')],
             [('     ', '')] + bar(gone / max(left + gone, 1), width)
             + [('  %d%% done' % round(100 * gone / max(left + gone, 1)), '2')]]
     return rows
@@ -1180,28 +1185,21 @@ def grow(end):
         if end - time.time() <= s['cap']:
             return extend(end)
         # Its loops were started by an older lfg and would ignore an end this far ahead.
-        pw = password('Keep the Mac awake until %s' % clock(end, s['now']),
-                      'It began under the old %d-hour limit: going further needs your password.'
-                      % (s['cap'] // 3600))
-        if pw is None:
-            return 1
-        with Busy():
-            new = start(end, pw, carry=s)
-        del pw
-        if new['kind'] == 'on' and new['until'] != end:
-            say('!', 'Could not extend', 'still on until ' + clock(new['until'], new['now']), style=colour(AMBER))
-            aside('What happened is in ~/.lfg/log')
-            return 1
-        return report(new, 'Extended', 'Could not extend')
-    # Ending this very moment, or already ended: starting again needs the password.
-    why = 'It was just ending, so this needs your password.' if s['kind'] == 'on' else \
-        'It ended while you were choosing, so this starts it again.'
+        why = 'It began under the old %d-hour limit: going further needs your password.' % (s['cap'] // 3600)
+    else:
+        # Ending this very moment, or already ended: starting again needs the password.
+        why = 'It was just ending, so this needs your password.' if s['kind'] == 'on' else \
+            'It ended while you were choosing, so this starts it again.'
     pw = password('Keep the Mac awake until %s' % clock(end, s['now']), why)
     if pw is None:
         return 1
     with Busy():
         new = start(end, pw)
     del pw
+    if new['kind'] == 'on' and new['until'] != end:
+        say('!', 'Could not extend', 'still on until ' + clock(new['until'], new['now']), style=colour(AMBER))
+        aside('What happened is in ~/.lfg/log')
+        return 1
     return report(new, 'Extended', 'Could not extend')
 
 
