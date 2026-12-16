@@ -656,6 +656,13 @@ class ScreenLock(Sandbox):
         self.assertEqual(self.read('lock').strip(), 'off')
         self.assertEqual(len(self.still_off_notes()), 1)  # it says so, not silence
 
+    def test_the_right_password_on_the_third_try_says_nothing_is_wrong(self):
+        self.write('dialog', 'a\nb\ntestpw\n')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 3)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+        self.assertEqual(self.still_off_notes(), [])
+
     def test_no_dialog_when_the_lock_is_already_back(self):
         self.assertEqual(self.lfg('0.0015'), 0, self.out)
         self.write('lock', 'immediate')  # put back by hand before the end
