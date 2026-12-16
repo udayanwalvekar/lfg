@@ -565,6 +565,7 @@ class ScreenLock(Sandbox):
         self.assertEqual(self.lfg('0.0015'), 0, self.out)  # ~5 s
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
         self.assertTrue(self.wait(lambda: not self.awake_running(), 10))
+        self.assertTrue(self.wait(lambda: not self.relock_running(), 60))  # the ending is its own process
         time.sleep(1)
 
     def test_the_end_is_one_dialog_that_says_what_it_is(self):
