@@ -109,9 +109,9 @@ _READ = ('e=; if [ -f "$f" ] && [ ! -L "$f" ]; then e=$(/usr/bin/head -c 12 "$f"
 ROOT_LOOP = ('f=$1; tick=$2; good=$3; pmset=$4; cap=$5; '
              'while :; do ' + _READ + '/bin/sleep "$tick"; done; "$pmset" -a disablesleep 0')
 # As him: keep the Mac awake (caffeinate ends by itself if this loop is killed). Ten minutes before the end, a
-# notification ("lfg ends at 23:34. Run lfg +3 to add 3 hours"). At a natural end, once you have been idle a while
-# (so it never lands on what you are typing), one dialog with a padlock icon says what happened and what the
-# password is for. Cancel leaves the lock off.
+# notification ("lfg ends at 23:34. Run lfg +3 in Terminal to add 3 hours"). At a natural end, once you have been
+# idle a while (so it never lands on what you are typing), one dialog with a padlock icon says what happened and
+# what the password is for. Cancel leaves the lock off.
 # $6 osascript, $7 sysadminctl, $8 the lock setting from before lfg (off = nothing to put back: nothing at the end),
 # $9 ioreg, $10 idle seconds, $11 padlock icon, $12 heads-up seconds (0 = none).
 # Loops that end together: only the one that makes $f.relock asks. Nothing is asked once the lock is back on.
@@ -132,8 +132,8 @@ PASSWORD = osa_args('on run a', 'tell me to activate', 'set ic to note',
                     'text returned of (display dialog (item 1 of a) default answer "" with hidden answer '
                     'with title "lfg" with icon ic '
                     'buttons {"Cancel", "Turn On"} default button 2 cancel button 1)', 'end run')
-ASK_TEXT = ('lfg is over, and your screen lock is still off.\n'
-            'Enter your Mac password to turn it back on. macOS asks for it whenever this setting changes.')
+ASK_TEXT = ('lfg has ended, but your screen lock is still off.\n'
+            'Enter your Mac password to turn it back on. macOS needs it to change this setting.')
 # The ending runs as its own process (lfg-relock), so a dialog still waiting for you to stop typing is never
 # mistaken for a run: a new lfg starts as usual and the waiting one then sees a later end and quits.
 # Args: $1 end file, $2 tick, $3 sysadminctl, $4 osascript, $5 lock setting to put back, $6 ioreg, $7 idle seconds,
@@ -143,8 +143,8 @@ END_LOOP = ('f=$1; tick=$2; sac=$3; osa=$4; val=$5; ior=$6; idl=$7; lck=$8; m=$9
             'lock_off() { "$sac" -screenLock status 2>&1 | /usr/bin/grep -q "screenLock is off"; }; '
             'again() { x=$(/usr/bin/head -c 12 "$f" 2>/dev/null); case $x in ""|*[!0-9]*) return 1;; esac; '
             '[ "$x" -gt "$(/bin/date +%s)" ]; }; '
-            'giveup() { lock_off || exit 0; again && exit 0; "$osa" ' + NOTIFY + ' "Your screen lock is still off. '
-            'Run lfg off to turn it on." >/dev/null 2>&1; exit 0; }; '
+            'giveup() { lock_off || exit 0; again && exit 0; "$osa" ' + NOTIFY + ' "Screen lock is still off. '
+            'Run lfg off in Terminal to turn it back on." >/dev/null 2>&1; exit 0; }; '
             'while :; do lock_off || exit 0; again && exit 0; '
             'i=$("$ior" -c IOHIDSystem | /usr/bin/awk \'/HIDIdleTime/{print int($NF/1000000000); exit}\'); '
             '[ -z "$i" ] || [ "$i" -ge "$idl" ] && break; /bin/sleep "$tick"; done; '
@@ -153,7 +153,7 @@ END_LOOP = ('f=$1; tick=$2; sac=$3; osa=$4; val=$5; ior=$6; idl=$7; lck=$8; m=$9
             'p=$("$osa" ' + PASSWORD + ' "$m" "$lck") || giveup; '
             'lock_off || exit 0; again && exit 0; '
             'printf "%s\\n" "$p" | "$sac" -screenLock "$val" -password - >/dev/null 2>&1; '
-            'n=$((n+1)); m="That password didn\'t work. Enter your Mac password to turn the screen lock back on."; '
+            'n=$((n+1)); m="That password didn\'t work. Try your Mac password again."; '
             'done; giveup')
 # Args: $1 end file, $2 tick, $3 end at start, $4 caffeinate, $5 furthest end allowed, $6 osascript, $7 sysadminctl,
 # $8 lock setting before lfg, $9 ioreg, $10 idle seconds, $11 padlock icon, $12 heads-up seconds, $13 END_LOOP,
@@ -163,7 +163,7 @@ USER_LOOP = ('f=$1; tick=$2; good=$3; caff=$4; cap=$5; osa=$6; sac=$7; val=$8; i
              'while :; do ' + _READ +
              'd=$((e - now)); if [ "$d" -gt "$wn" ]; then seen=1; w=; '
              'elif [ -n "$seen" ] && [ -z "$w" ] && [ "$wn" -gt 0 ]; then w=1; '
-             '"$osa" ' + NOTIFY + ' "lfg ends at $(/bin/date -r "$e" +%H:%M). Run lfg +3 to add 3 hours." >/dev/null 2>&1; fi; '
+             '"$osa" ' + NOTIFY + ' "lfg ends at $(/bin/date -r "$e" +%H:%M). Run lfg +3 in Terminal to add 3 hours." >/dev/null 2>&1; fi; '
              'if [ -z "$c" ] || ! kill -0 "$c" 2>/dev/null; then "$caff" -dimsu -t 259200 -w $$ & c=$!; fi; '
              '/bin/sleep "$tick"; done; '
              '[ -n "$c" ] && kill "$c" 2>/dev/null; '

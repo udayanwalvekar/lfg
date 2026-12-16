@@ -572,7 +572,7 @@ class ScreenLock(Sandbox):
         self.assertEqual(len(self.osa_calls()), 1)  # one dialog: no second screen, no Terminal window
         d = self.read('calls.log')  # the text has a line break, so one call spans two log lines
         self.assertIn('LockedIcon.icns', d)
-        self.assertIn('lfg is over, and your screen lock is still off.', d)
+        self.assertIn('lfg has ended, but your screen lock is still off.', d)
         self.assertIn('Enter your Mac password to turn it back on.', d)
         self.assertIn('buttons {"Cancel", "Turn On"}', d)
         self.assertNotIn('Terminal', ' '.join(self.calls()))
@@ -611,7 +611,7 @@ class ScreenLock(Sandbox):
             self.assertTrue(self.wait(lambda: self.heads_up(), 15))
         self.assertEqual(len(self.heads_up()), 1)
         self.assertIn('lfg ends at', self.heads_up()[0])
-        self.assertIn('lfg +3 to add 3 hours', self.heads_up()[0])
+        self.assertIn('lfg +3 in Terminal to add 3 hours', self.heads_up()[0])
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 20))
         time.sleep(1)
         self.assertEqual(len(self.heads_up()), 1)  # once
