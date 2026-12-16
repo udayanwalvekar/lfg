@@ -91,7 +91,7 @@ lfg updates itself, like Claude Code. About once a day, when you use it, it chec
 
 ## What it does
 
-While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. Ten minutes before the end, a notification says when it ends and how to add time (`lfg +3`). When the time is up, lid sleep comes back by itself. A dialog then asks for your password to put the screen lock back the way you had it. It waits until you've stopped typing for 30 seconds. If you keep the lock off, there's no dialog and it stays off. Press Cancel to skip it; the lock then stays off until you run `lfg off`. If the dialog doesn't show up, run `lfg off`.
+While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. Ten minutes before the end, a notification says when it ends and how to add time (`lfg +3`). When the time is up, lid sleep comes back by itself. A dialog then asks for your password to put the screen lock back the way you had it. It waits until you've stopped typing for 30 seconds. If you keep the lock off, there's no dialog and it stays off. Press Cancel to skip it; a notification then says the lock is still off, and it stays off until you run `lfg off`. Starting or stopping lfg closes a dialog that is still open. If the dialog doesn't show up, run `lfg off`.
 
 - **Anyone who opens the lid gets in without a password while it's on.** Keep the laptop with you, or turn lfg off before you leave it somewhere.
 - Don't put the Mac in a bag while it's on: a closed laptop that stays awake gets hot.

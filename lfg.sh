@@ -127,7 +127,7 @@ def osa_args(*lines):
 
 
 NOTIFY = osa_args('on run a', 'display notification (item 1 of a) with title "lfg"', 'end run')
-PASSWORD = osa_args('on run a', 'set ic to note',
+PASSWORD = osa_args('on run a', 'tell me to activate', 'set ic to note',
                     'if (item 2 of a) is not "" then set ic to ((POSIX file (item 2 of a)) as alias)',
                     'text returned of (display dialog (item 1 of a) default answer "" with hidden answer '
                     'with title "lfg" with icon ic '
@@ -143,15 +143,18 @@ END_LOOP = ('f=$1; tick=$2; sac=$3; osa=$4; val=$5; ior=$6; idl=$7; lck=$8; m=$9
             'lock_off() { "$sac" -screenLock status 2>&1 | /usr/bin/grep -q "screenLock is off"; }; '
             'again() { x=$(/usr/bin/head -c 12 "$f" 2>/dev/null); case $x in ""|*[!0-9]*) return 1;; esac; '
             '[ "$x" -gt "$(/bin/date +%s)" ]; }; '
+            'giveup() { "$osa" ' + NOTIFY + ' "Your screen lock is still off. Run lfg off to turn it on." '
+            '>/dev/null 2>&1; exit 0; }; '
             'while :; do lock_off || exit 0; again && exit 0; '
             'i=$("$ior" -c IOHIDSystem | /usr/bin/awk \'/HIDIdleTime/{print int($NF/1000000000); exit}\'); '
-            '[ "@@{i:-0}" -ge "$idl" ] && break; /bin/sleep "$tick"; done; '
+            '[ -z "$i" ] || [ "$i" -ge "$idl" ] && break; /bin/sleep "$tick"; done; '
             'n=0; while [ $n -lt 3 ]; do '
-            'lock_off || exit 0; '
-            'p=$("$osa" ' + PASSWORD + ' "$m" "$lck") || exit 0; '
+            'lock_off || exit 0; again && exit 0; '
+            'p=$("$osa" ' + PASSWORD + ' "$m" "$lck") || giveup; '
+            'lock_off || exit 0; again && exit 0; '
             'printf "%s\\n" "$p" | "$sac" -screenLock "$val" -password - >/dev/null 2>&1; '
-            'n=$((n+1)); m="That password didn\'t work. Try again."; '
-            'done').replace('@@{', '$' + '{')
+            'n=$((n+1)); m="That password didn\'t work. Enter your Mac password to turn the screen lock back on."; '
+            'done; giveup')
 # Args: $1 end file, $2 tick, $3 end at start, $4 caffeinate, $5 furthest end allowed, $6 osascript, $7 sysadminctl,
 # $8 lock setting before lfg, $9 ioreg, $10 idle seconds, $11 padlock icon, $12 heads-up seconds, $13 END_LOOP,
 # $14 the dialog text.
@@ -170,6 +173,24 @@ USER_LOOP = ('f=$1; tick=$2; good=$3; caff=$4; cap=$5; osa=$6; sac=$7; val=$8; i
 
 def icon(path):
     return path if os.path.isfile(path) else ''
+
+
+def stop_relock():
+    """An ending still waiting or asking belongs to the run that ended: when a run starts or stops, stop it and
+    close its dialog."""
+    procs = processes()
+    ids = {p['pid'] for p in procs if p['cmd'].startswith(SH + ' -c ') and (' lfg-relock %s ' % DEADLINE) in p['cmd']}
+    found = set(ids)
+    while True:
+        more = {p['pid'] for p in procs if p['ppid'] in found} - found
+        if not more:
+            break
+        found |= more
+    for pid in sorted(found, reverse=True):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def clear_relock():
@@ -548,6 +569,7 @@ def start(end, pw):
         write_end(carry['end'] or 0)
         log('old loops did not stop: end file put back')
         return status()
+    stop_relock()
     write_end(end)
     clear_relock()
     log('end set to %s' % clock(end))
@@ -580,6 +602,7 @@ def start(end, pw):
 
 def turn_off(pw):
     write_end(0)  # the loops see 0 at their next look and end quietly (no lock dialog)
+    stop_relock()
     clear_relock()
     r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '0'], pw)
     log('off: lid sleep back on, exit %d' % r.returncode)

@@ -63,6 +63,7 @@ echo "osascript $*" >> "$D/calls.log"
 case "$*" in
   *"display notification"*) exit 0;;
   *"hidden answer"*)
+    [ -f "$D/dialog-hold" ] && sleep 30
     [ -f "$D/dialog-cancel" ] && exit 1
     if [ -s "$D/dialog" ]; then
       head -n 1 "$D/dialog"; sed '1d' "$D/dialog" > "$D/dialog.rest"; mv "$D/dialog.rest" "$D/dialog"
@@ -75,6 +76,7 @@ esac
     # Seconds since the last key or click: the file "idle" (default 999).
     'ioreg': r'''#!/bin/bash
 D="$LFG_TEST_DIR"
+[ "$(cat "$D/idle" 2>/dev/null)" = none ] && exit 0
 printf '    "HIDIdleTime" = %s\n' "$(( $(cat "$D/idle" 2>/dev/null || echo 999) * 1000000000 ))"
 ''',
     # Real ps, but only the sandbox's own processes.
@@ -171,7 +173,14 @@ class Sandbox(unittest.TestCase):
         return [c for c in self.osa_calls() if 'hidden answer' in c]
 
     def heads_up(self):
-        return [c for c in self.osa_calls() if 'display notification' in c]
+        return [c for c in self.osa_calls() if 'display notification' in c and 'lfg ends at' in c]
+
+    def still_off_notes(self):
+        return [c for c in self.osa_calls() if 'display notification' in c and 'still off' in c]
+
+    def relock_running(self):
+        table = subprocess.run(['/bin/ps', '-axww', '-o', 'command='], capture_output=True, text=True).stdout
+        return any(' lfg-relock %s ' % lfg.DEADLINE in l for l in table.splitlines())
 
     def lfg(self, *args):
         out = io.StringIO()
@@ -631,6 +640,7 @@ class ScreenLock(Sandbox):
         self.run_to_its_end()
         self.assertEqual(len(self.pw_dialogs()), 1)
         self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertEqual(len(self.still_off_notes()), 1)
 
     def test_a_wrong_password_asks_again_then_puts_it_back(self):
         self.write('dialog', 'wrong\ntestpw\n')
@@ -644,6 +654,7 @@ class ScreenLock(Sandbox):
         self.run_to_its_end()
         self.assertEqual(len(self.pw_dialogs()), 3)
         self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertEqual(len(self.still_off_notes()), 1)  # it says so, not silence
 
     def test_no_dialog_when_the_lock_is_already_back(self):
         self.assertEqual(self.lfg('0.0015'), 0, self.out)
@@ -651,6 +662,40 @@ class ScreenLock(Sandbox):
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
         time.sleep(1)
         self.assertEqual(self.osa_calls(), [])
+
+    def test_an_open_dialog_is_closed_when_a_new_run_starts(self):
+        self.write('dialog-hold', '')
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), 20))
+        self.assertTrue(self.relock_running())
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertTrue(self.wait(lambda: not self.relock_running(), 5))
+        self.assertEqual(self.read('lock').strip(), 'off')  # the new run keeps it off; the old dialog cannot put it back
+        self.assertFalse([c for c in self.calls() if c.startswith('sysadminctl -screenLock immediate')])
+
+    def test_lfg_off_closes_an_open_dialog(self):
+        self.write('dialog-hold', '')
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), 20))
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertTrue(self.wait(lambda: not self.relock_running(), 5))
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_no_idle_reading_does_not_wait_forever(self):
+        self.write('idle', 'none')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 1)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_the_heads_up_comes_again_after_an_extension(self):
+        self.write('lock', 'immediate')
+        with mock.patch.object(lfg, 'WARN_SECS', 4):
+            self.assertEqual(self.lfg('0.002'), 0, self.out)  # ~7 s
+            self.assertTrue(self.wait(lambda: len(self.heads_up()) == 1, 15))
+            self.assertEqual(self.lfg('+0.002'), 0, self.out)  # ~7 s more: out of the window again
+            self.assertTrue(self.wait(lambda: len(self.heads_up()) == 2, 15))
 
     def test_a_new_run_clears_the_one_asker_guard(self):
         self.run_to_its_end()
