@@ -67,14 +67,14 @@ background and installs it for next time. `lfg update off` turns that off, `lfg 
 
 How it works: one time on disk (~/.lfg/until) says when it ends. Two small background loops read it every
 20 seconds: one (run as admin) turns lid sleep back on when the time has passed, the other keeps the Mac
-awake until then and, at the end, opens a Terminal window asking for the password to turn the screen lock
+awake until then and, at the end, asks for the password in one dialog to turn the screen lock
 back on. Extending = writing a later time; nothing is restarted.
 https://github.com/udayanwalvekar/lfg
 """
 import datetime, fcntl, getpass, os, pwd, re, select, shutil, signal, stat, subprocess, sys, tempfile, termios, time, tty
 
 # Digits and dots only, and nothing after it on the line: older lfgs run the update and look for exactly this.
-VERSION = '1.1.1'
+VERSION = '1.1.2'
 REPO = 'udayanwalvekar/lfg'
 LATEST = 'https://raw.githubusercontent.com/%s/main/lfg.sh' % REPO
 CHECK_EVERY = 24 * 3600  # how often lfg looks for a newer lfg by itself
@@ -88,7 +88,7 @@ LOCK_BEFORE = os.path.join(STATE, 'lock-before')  # the screen lock as it was be
 LOG = os.path.join(STATE, 'log')
 SUDO, PMSET, SYSADMINCTL, ID = '/usr/bin/sudo', '/usr/bin/pmset', '/usr/sbin/sysadminctl', '/usr/bin/id'
 CAFFEINATE, OSASCRIPT, PS, SH = '/usr/bin/caffeinate', '/usr/bin/osascript', '/bin/ps', '/bin/sh'
-CURL, NOTHING = '/usr/bin/curl', '/usr/bin/true'
+CURL = '/usr/bin/curl'
 ROOT = 'root'  # the user the admin loop runs as
 TICK = 20  # seconds between the loops' looks at the end time
 DEFAULT_HOURS = 3
@@ -108,20 +108,96 @@ _READ = ('e=; if [ -f "$f" ] && [ ! -L "$f" ]; then e=$(/usr/bin/head -c 12 "$f"
 # As admin: lid sleep comes back once the end has passed.
 ROOT_LOOP = ('f=$1; tick=$2; good=$3; pmset=$4; cap=$5; '
              'while :; do ' + _READ + '/bin/sleep "$tick"; done; "$pmset" -a disablesleep 0')
-# As him: keep the Mac awake (caffeinate ends by itself if this loop is killed), and at a natural end open a
-# Terminal window for the password that puts the screen lock back as it was. Turned off by hand (0) = no window.
-# Screen lock off before lfg = $6 is a program that does nothing, so no window.
-USER_LOOP = ('f=$1; tick=$2; good=$3; caff=$4; cap=$5; osa=$6; c=; '
+# As him: keep the Mac awake (caffeinate ends by itself if this loop is killed). Ten minutes before the end, a
+# notification ("lfg ends at 23:34. Run lfg +3 in Terminal to add 3 hours"). At a natural end, once you have been
+# idle a while (so it never lands on what you are typing), one dialog with a padlock icon says what happened and
+# what the password is for. Cancel leaves the lock off.
+# $6 osascript, $7 sysadminctl, $8 the lock setting from before lfg (off = nothing to put back: nothing at the end),
+# $9 ioreg, $10 idle seconds, $11 padlock icon, $12 heads-up seconds (0 = none).
+# Loops that end together: only the one that makes $f.relock asks. Nothing is asked once the lock is back on.
+ICONS = '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/'
+LOCKED_ICON = ICONS + 'LockedIcon.icns'
+IOREG = '/usr/sbin/ioreg'
+IDLE_SECS = 30  # idle time before the dialog may appear
+WARN_SECS = 600  # heads-up notification this long before the end
+
+
+def osa_args(*lines):
+    return ' '.join("-e '%s'" % l for l in lines)
+
+
+NOTIFY = osa_args('on run a', 'display notification (item 1 of a) with title "lfg"', 'end run')
+PASSWORD = osa_args('on run a', 'tell me to activate', 'set ic to note',
+                    'if (item 2 of a) is not "" then set ic to ((POSIX file (item 2 of a)) as alias)',
+                    'text returned of (display dialog (item 1 of a) default answer "" with hidden answer '
+                    'with title "lfg" with icon ic '
+                    'buttons {"Cancel", "Turn On"} default button 2 cancel button 1)', 'end run')
+ASK_TEXT = ('lfg has ended, but your screen lock is still off.\n'
+            'Enter your Mac password to turn it back on. macOS needs it to change this setting.')
+# The ending runs as its own process (lfg-relock), so a dialog still waiting for you to stop typing is never
+# mistaken for a run: a new lfg starts as usual and the waiting one then sees a later end and quits.
+# Args: $1 end file, $2 tick, $3 sysadminctl, $4 osascript, $5 lock setting to put back, $6 ioreg, $7 idle seconds,
+# $8 padlock icon, $9 the text.
+END_LOOP = ('f=$1; tick=$2; sac=$3; osa=$4; val=$5; ior=$6; idl=$7; lck=$8; m=$9; '
+            '/bin/mkdir "$f.relock" 2>/dev/null || exit 0; '
+            'lock_off() { "$sac" -screenLock status 2>&1 | /usr/bin/grep -q "screenLock is off"; }; '
+            'again() { x=$(/usr/bin/head -c 12 "$f" 2>/dev/null); case $x in ""|*[!0-9]*) return 1;; esac; '
+            '[ "$x" -gt "$(/bin/date +%s)" ]; }; '
+            'giveup() { lock_off || exit 0; again && exit 0; "$osa" ' + NOTIFY + ' "Screen lock is still off. '
+            'Run lfg off in Terminal to turn it back on." >/dev/null 2>&1; exit 0; }; '
+            'while :; do lock_off || exit 0; again && exit 0; '
+            'i=$("$ior" -c IOHIDSystem | /usr/bin/awk \'/HIDIdleTime/{print int($NF/1000000000); exit}\'); '
+            '[ -z "$i" ] || [ "$i" -ge "$idl" ] && break; /bin/sleep "$tick"; done; '
+            'n=0; while [ $n -lt 3 ]; do '
+            'lock_off || exit 0; again && exit 0; '
+            'p=$("$osa" ' + PASSWORD + ' "$m" "$lck") || giveup; '
+            'lock_off || exit 0; again && exit 0; '
+            'printf "%s\\n" "$p" | "$sac" -screenLock "$val" -password - >/dev/null 2>&1; '
+            'n=$((n+1)); m="That password didn\'t work. Try your Mac password again."; '
+            'done; giveup')
+# Args: $1 end file, $2 tick, $3 end at start, $4 caffeinate, $5 furthest end allowed, $6 osascript, $7 sysadminctl,
+# $8 lock setting before lfg, $9 ioreg, $10 idle seconds, $11 padlock icon, $12 heads-up seconds, $13 END_LOOP,
+# $14 the dialog text.
+USER_LOOP = ('f=$1; tick=$2; good=$3; caff=$4; cap=$5; osa=$6; sac=$7; val=$8; ior=$9; idl=@@{10}; lck=@@{11}; '
+             'wn=@@{12}; fin=@@{13}; txt=@@{14}; c=; seen=; w=; '
              'while :; do ' + _READ +
+             'd=$((e - now)); if [ "$d" -gt "$wn" ]; then seen=1; w=; '
+             'elif [ -n "$seen" ] && [ -z "$w" ] && [ "$wn" -gt 0 ]; then w=1; '
+             '"$osa" ' + NOTIFY + ' "lfg ends at $(/bin/date -r "$e" +%H:%M). Run lfg +3 in Terminal to add 3 hours." >/dev/null 2>&1; fi; '
              'if [ -z "$c" ] || ! kill -0 "$c" 2>/dev/null; then "$caff" -dimsu -t 259200 -w $$ & c=$!; fi; '
              '/bin/sleep "$tick"; done; '
              '[ -n "$c" ] && kill "$c" 2>/dev/null; '
-             '[ "$e" -ne 0 ] && "$osa" -e "$7" -e "$8"')
-def relock(value):
-    """The Terminal window's script at a natural end: the screen lock back to `value` (immediate or seconds,
-    already checked to be one of those)."""
-    return ('tell application "Terminal" to do script "echo; echo \'  lfg is over. Type your Mac password to turn '
-            'the screen lock back on.\'; sysadminctl -screenLock %s -password -"' % value)
+             '[ "$e" -ne 0 ] && [ "$val" != off ] || exit 0; '
+             'exec /bin/sh -c "$fin" lfg-relock "$f" "$tick" "$sac" "$osa" "$val" "$ior" "$idl" "$lck" "$txt"').replace('@@{', '$' + '{')
+
+
+def icon(path):
+    return path if os.path.isfile(path) else ''
+
+
+def stop_relock():
+    """An ending still waiting or asking belongs to the run that ended: when a run starts or stops, stop it and
+    close its dialog."""
+    procs = processes()
+    ids = {p['pid'] for p in procs if p['cmd'].startswith(SH + ' -c ') and (' lfg-relock %s ' % DEADLINE) in p['cmd']}
+    found = set(ids)
+    while True:
+        more = {p['pid'] for p in procs if p['ppid'] in found} - found
+        if not more:
+            break
+        found |= more
+    for pid in sorted(found, reverse=True):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def clear_relock():
+    try:
+        os.rmdir(DEADLINE + '.relock')
+    except OSError:
+        pass
 
 # ---- looks (same colours as ccd / ccdm) ------------------------------------------------------------------
 TEAL, SKY, AMBER = (45, 212, 191), (56, 189, 248), (251, 191, 36)
@@ -328,7 +404,7 @@ def read_lock_before():
 
 def remember_lock(now):
     """Before a run turns the screen lock off: keep how it was, to put it back exactly so. A lock that is off
-    only because an earlier run's lock window was ignored keeps the setting saved back then."""
+    only because an earlier run's lock dialog was ignored keeps the setting saved back then."""
     if now is None or (now == 'off' and read_lock_before() is not None):
         return
     write_text(LOCK_BEFORE, now)
@@ -476,7 +552,7 @@ def start(end, pw):
     """Make lfg run until `end`. Reads the Mac afresh: what was on screen before the password may be stale.
     The admin loop comes first, so lid sleep is only switched off once something will switch it back on.
     Loops already running that can't follow an end this far ahead (started by an older lfg, whose limit was 72
-    hours) are told to stop (0: no lock window) and new ones start; when the run began is kept.
+    hours) are told to stop (0: no lock dialog) and new ones start; when the run began is kept.
     Returns the status afterwards; the caller reports from that, never from what it hoped."""
     s, carry = status(), None
     if (s['admin'] or s['awake']) and end - time.time() > s['cap']:
@@ -493,7 +569,9 @@ def start(end, pw):
         write_end(carry['end'] or 0)
         log('old loops did not stop: end file put back')
         return status()
+    stop_relock()
     write_end(end)
+    clear_relock()
     log('end set to %s' % clock(end))
     # When this run began: carried over from a run already going, else now.
     began = (carry or s)['started'] if (carry or s)['kind'] == 'on' else None
@@ -511,8 +589,8 @@ def start(end, pw):
     log('lid sleep off: exit %d' % r.returncode)
     if not s['awake']:
         subprocess.Popen([SH, '-c', USER_LOOP, 'lfg-user', DEADLINE, str(TICK), str(end), CAFFEINATE,
-                          str(MAX_HOURS * 3600), NOTHING if was == 'off' else OSASCRIPT,
-                          'tell application "Terminal" to activate', relock(was)],
+                          str(MAX_HOURS * 3600), OSASCRIPT, SYSADMINCTL, was, IOREG, str(IDLE_SECS),
+                          icon(LOCKED_ICON), str(WARN_SECS), END_LOOP, ASK_TEXT],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
     screen_lock(pw, 'off')
@@ -523,7 +601,9 @@ def start(end, pw):
 
 
 def turn_off(pw):
-    write_end(0)  # the loops see 0 at their next look and end quietly (no lock window)
+    write_end(0)  # the loops see 0 at their next look and end quietly (no lock dialog)
+    stop_relock()
+    clear_relock()
     r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '0'], pw)
     log('off: lid sleep back on, exit %d' % r.returncode)
     was = read_lock_before() or 'immediate'  # no record: on is the safe side
