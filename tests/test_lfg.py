@@ -1229,7 +1229,7 @@ class Helped(Sandbox):
         lfg.write_end(int(time.time()) + 3600)
         self.assertTrue(lfg.ask_helper('on %d off' % (time.time() + 3600)).get('ok'))
         self.assertEqual(self.read('lock').strip(), 'off')
-        self.assertTrue(lfg.ask_helper('off').get('ok'))
+        self.assertTrue(lfg.ask_helper('off off').get('ok'))  # and says so again: the helper's own record wins
         self.assertEqual(self.read('lock').strip(), 'immediate')
 
     def test_a_failed_pmset_leaves_nothing_half_on(self):
@@ -1283,8 +1283,9 @@ class Helped(Sandbox):
         texts += ["  ✓  lfg won't ask for your Mac password again  ·  lfg uninstall takes it away",
                   "  !  lfg couldn't keep it, so it asks again next time  ·  see ~/.lfg/log",
                   '  ✦  Your Mac password changed since lfg kept it',
-                  '     Type the new one once; lfg keeps it instead.',
+                  '     Type your Mac password once; lfg keeps it instead.',
                   '  !  Your Mac password changed since lfg kept it  ·  type lfg in Terminal once',
+                  '  !  macOS no longer takes the password lfg kept  ·  type lfg in Terminal once',
                   "  !  Nothing was removed  ·  lfg's helper is still here · try it in Terminal",
                   '  ✓  lfg keeps the new password  ·  it won\'t ask again']
         for t in texts:

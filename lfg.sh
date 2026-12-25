@@ -589,7 +589,7 @@ CONSOLE = '/dev/console'  # owned by whoever is logged in at the Mac
 HELPER = 'helper'  # "the helper does it": what get_admin() returns instead of a password
 KEEP_NOTE = "Once: lfg keeps it sealed on this Mac and won't ask again."
 WHY = {'password': 'Your Mac password changed since lfg kept it.',
-       'lock': "macOS wouldn't switch the screen lock with the password lfg kept.",
+       'lock': 'macOS no longer takes the password lfg kept.',
        'session': "Nobody is logged in at the Mac, so the screen lock can't be switched.",
        'wait': 'Too many wrong passwords: try again in 10 minutes.'}
 
