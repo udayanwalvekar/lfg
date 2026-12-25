@@ -64,13 +64,34 @@ w=; while [ $# -gt 0 ]; do [ "$1" = -w ] && w=$2; shift; done
 while kill -0 "$w" 2>/dev/null; do sleep 0.2; done
 echo "caffeinate-ended" >> "$LFG_TEST_DIR/calls.log"
 ''',
+    # osascript: a notification does nothing; the dialog types the next line of "dialog" (default: the right
+    # password; "dialog-cancel" = Not now).
     'osascript': r'''#!/bin/bash
-echo "osascript $*" >> "$LFG_TEST_DIR/calls.log"
+D="$LFG_TEST_DIR"
+echo "osascript $*" >> "$D/calls.log"
+case "$*" in
+  *"display notification"*) exit 0;;
+  *"hidden answer"*)
+    [ -f "$D/dialog-hold" ] && sleep 30
+    [ -f "$D/dialog-cancel" ] && exit 1
+    if [ -s "$D/dialog" ]; then
+      head -n 1 "$D/dialog"; sed '1d' "$D/dialog" > "$D/dialog.rest"; mv "$D/dialog.rest" "$D/dialog"
+    else
+      echo testpw
+    fi;;
+  *) exit 0;;
+esac
+''',
+    # Seconds since the last key or click: the file "idle" (default 999).
+    'ioreg': r'''#!/bin/bash
+D="$LFG_TEST_DIR"
+[ "$(cat "$D/idle" 2>/dev/null)" = none ] && exit 0
+printf '    "HIDIdleTime" = %s\n' "$(( $(cat "$D/idle" 2>/dev/null || echo 999) * 1000000000 ))"
 ''',
     # Real ps, but only the sandbox's own processes.
     'ps': r'''#!/bin/bash
 D="$LFG_TEST_DIR"
-/bin/ps "$@" | grep -F "$D/state" | grep -v grep
+/bin/ps "$@" | grep -F "$D/state" | grep -v "grep -F"
 exit 0
 ''',
     # Never reaches the internet.
@@ -103,7 +124,7 @@ cat "$LFG_TEST_DIR/groups" 2>/dev/null || echo "staff everyone admin"
 }
 
 
-SANDBOXED = ('SUDO', 'PMSET', 'SYSADMINCTL', 'CAFFEINATE', 'OSASCRIPT', 'PS', 'ID', 'CURL', 'STATE', 'DEADLINE', 'LOG',
+SANDBOXED = ('SUDO', 'PMSET', 'SYSADMINCTL', 'CAFFEINATE', 'OSASCRIPT', 'IOREG', 'PS', 'ID', 'CURL', 'STATE', 'DEADLINE', 'LOG',
              'STARTED', 'LOCK_BEFORE', 'SHARE', 'HOME', 'LAUNCHCTL', 'TMUTIL', 'KEPT', 'HELPER_TOOLS', 'DAEMONS',
              'HELPER_SOURCE', 'HELPER_DEADLINE', 'CONSOLE')
 
@@ -123,7 +144,7 @@ class Sandbox(unittest.TestCase):
         state = self.d + '/state'
         self.patches = [mock.patch.multiple(
             lfg, SUDO=b + 'sudo', PMSET=b + 'pmset', SYSADMINCTL=b + 'sysadminctl', CAFFEINATE=b + 'caffeinate',
-            OSASCRIPT=b + 'osascript', PS=b + 'ps', ID=b + 'id', ROOT=ME, TICK=1,
+            OSASCRIPT=b + 'osascript', IOREG=b + 'ioreg', IDLE_SECS=2, PS=b + 'ps', ID=b + 'id', ROOT=ME, TICK=1,
             STATE=state, DEADLINE=state + '/until', LOG=state + '/log', STARTED=state + '/started', LOCK_BEFORE=state + '/lock-before',
             CURL=b + 'curl',
             SHARE=self.d + '/share', HOME=self.d + '/home',
@@ -186,6 +207,22 @@ class Sandbox(unittest.TestCase):
 
     def calls(self):
         return self.read('calls.log').splitlines()
+
+    def osa_calls(self):
+        return [c for c in self.calls() if c.startswith('osascript')]
+
+    def pw_dialogs(self):
+        return [c for c in self.osa_calls() if 'hidden answer' in c]
+
+    def heads_up(self):
+        return [c for c in self.osa_calls() if 'display notification' in c and 'lfg ends at' in c]
+
+    def still_off_notes(self):
+        return [c for c in self.osa_calls() if 'display notification' in c and 'still off' in c]
+
+    def relock_running(self):
+        table = subprocess.run(['/bin/ps', '-axww', '-o', 'command='], capture_output=True, text=True).stdout
+        return any(' lfg-relock %s ' % lfg.DEADLINE in l for l in table.splitlines())
 
     def lfg(self, *args):
         out = io.StringIO()
@@ -397,7 +434,10 @@ class Ending(Sandbox):
         self.assertEqual(self.read('sleepdisabled').strip(), '1')
         self.assertTrue(self.wait(lambda: self.loops() == (0, 0), second - time.time() + 6))
         self.assertEqual(len([c for c in self.calls() if c.startswith('pmset disablesleep 0')]), 1)
-        self.assertEqual(len([c for c in self.calls() if c.startswith('osascript')]), 1)  # the relock window
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), 10))  # the relock dialog
+        time.sleep(1)
+        self.assertEqual(len(self.pw_dialogs()), 1)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
         self.assertTrue(self.wait(lambda: not self.awake_running(), 3))  # keep-awake ends with it
         self.assertEqual(lfg.status()['kind'], 'off')
 
@@ -562,24 +602,156 @@ class ScreenLock(Sandbox):
         self.assertEqual(self.lfg('off'), 0, self.out)
         self.assertEqual(self.read('lock').strip(), '300')
 
-    def test_the_window_at_the_end_puts_back_the_delay(self):
-        self.write('lock', '300')
-        self.assertEqual(self.lfg('0.0015'), 0, self.out)
-        self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], 30))
-        osa = [c for c in self.calls() if c.startswith('osascript')][0]
-        self.assertIn('screenLock 300 -password', osa)
+    def run_to_its_end(self, setting='immediate'):
+        self.write('lock', setting)
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)  # ~5 s
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        self.assertTrue(self.wait(lambda: not self.awake_running(), 10))
+        self.assertTrue(self.wait(lambda: not self.relock_running(), 60))  # the ending is its own process
+        time.sleep(1)
 
-    def test_an_ignored_window_does_not_make_off_the_new_normal(self):
-        self.write('lock', '300')
-        self.assertEqual(self.lfg('2'), 0, self.out)
-        self.write('state/until', '0')  # it ends; the lock window is ignored, so the lock stays off
-        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 15))
-        self.write('sleepdisabled', '0')
-        self.assertEqual(self.read('lock').strip(), 'off')
-        self.assertEqual(self.lfg('2'), 0, self.out)  # a new run
-        self.assertEqual(self.read('state/lock-before').strip(), '300')
-        self.assertEqual(self.lfg('off'), 0, self.out)
+    def test_the_end_is_one_dialog_that_says_what_it_is(self):
+        self.run_to_its_end('300')
+        self.assertEqual(len(self.osa_calls()), 1)  # one dialog: no second screen, no Terminal window
+        d = self.read('calls.log')  # the text has a line break, so one call spans two log lines
+        self.assertIn('LockedIcon.icns', d)
+        self.assertIn('lfg has ended, but your screen lock is still off.', d)
+        self.assertIn('Enter your Mac password to turn it back on.', d)
+        self.assertIn('buttons {"Cancel", "Turn On"}', d)
+        self.assertNotIn('Terminal', ' '.join(self.calls()))
+        self.assertTrue([c for c in self.calls() if c.startswith('sysadminctl -screenLock 300 -password')])
         self.assertEqual(self.read('lock').strip(), '300')
+
+    def test_the_password_is_never_on_a_command_line(self):
+        self.run_to_its_end()
+        self.assertNotIn(PW, ' '.join(self.calls()))
+
+    def test_it_waits_until_you_stop_typing(self):
+        self.write('idle', '0')  # at the keyboard
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        time.sleep(9)  # well past the end
+        self.assertEqual(self.osa_calls(), [])
+        self.write('idle', '99')
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), 10))
+        self.assertTrue(self.wait(lambda: self.read('lock').strip() == 'immediate', 10))
+
+    def test_a_run_started_while_it_waits_cancels_the_dialog(self):
+        self.write('idle', '0')
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        time.sleep(8)
+        self.assertEqual(self.lfg('2'), 0, self.out)  # a new run: the old loop's waiting dialog must not show
+        self.assertEqual(self.loops(), (1, 1))  # started at once, not held up by the waiting dialog
+        self.write('idle', '99')
+        time.sleep(4)
+        self.assertEqual(self.pw_dialogs(), [])
+
+    def test_a_long_run_gets_a_heads_up_notification(self):
+        self.write('lock', 'immediate')
+        with mock.patch.object(lfg, 'WARN_SECS', 5):
+            self.assertEqual(self.lfg('0.003'), 0, self.out)  # ~11 s
+            self.assertTrue(self.wait(lambda: self.heads_up(), 15))
+        self.assertEqual(len(self.heads_up()), 1)
+        self.assertIn('lfg ends at', self.heads_up()[0])
+        self.assertIn('lfg +3 in Terminal to add 3 hours', self.heads_up()[0])
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 20))
+        time.sleep(1)
+        self.assertEqual(len(self.heads_up()), 1)  # once
+
+    def test_a_short_run_gets_no_heads_up(self):
+        self.run_to_its_end()
+        self.assertEqual(self.heads_up(), [])
+
+    def test_loops_that_end_together_ask_once(self):
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        end = lfg.read_end()
+        extra = subprocess.Popen([lfg.SH, '-c', lfg.USER_LOOP, 'lfg-user', lfg.DEADLINE, str(lfg.TICK), str(end),
+                                  lfg.CAFFEINATE, str(lfg.MAX_HOURS * 3600), lfg.OSASCRIPT, lfg.SYSADMINCTL, 'immediate',
+                                  lfg.IOREG, str(lfg.IDLE_SECS), lfg.LOCKED_ICON, str(lfg.WARN_SECS),
+                                  lfg.END_LOOP, lfg.ASK_TEXT],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0) and extra.poll() is not None, 30))
+        time.sleep(1)
+        self.assertEqual(len(self.pw_dialogs()), 1, self.calls())
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_not_now_on_the_password_leaves_the_lock_off_and_asks_nothing_more(self):
+        self.write('dialog-cancel', '')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 1)
+        self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertEqual(len(self.still_off_notes()), 1)
+
+    def test_a_wrong_password_asks_again_then_puts_it_back(self):
+        self.write('dialog', 'wrong\ntestpw\n')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 2)
+        self.assertIn("didn't work", self.pw_dialogs()[1])
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_it_gives_up_after_three_wrong_passwords(self):
+        self.write('dialog', 'a\nb\nc\ntestpw\n')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 3)
+        self.assertEqual(self.read('lock').strip(), 'off')
+        self.assertEqual(len(self.still_off_notes()), 1)  # it says so, not silence
+
+    def test_the_right_password_on_the_third_try_says_nothing_is_wrong(self):
+        self.write('dialog', 'a\nb\ntestpw\n')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 3)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+        self.assertEqual(self.still_off_notes(), [])
+
+    def test_no_dialog_when_the_lock_is_already_back(self):
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.write('lock', 'immediate')  # put back by hand before the end
+        self.assertTrue(self.wait(lambda: self.loops() == (0, 0), 30))
+        time.sleep(1)
+        self.assertEqual(self.osa_calls(), [])
+
+    def test_an_open_dialog_is_closed_when_a_new_run_starts(self):
+        self.write('dialog-hold', '')
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), 20))
+        self.assertTrue(self.relock_running())
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertTrue(self.wait(lambda: not self.relock_running(), 5))
+        self.assertEqual(self.read('lock').strip(), 'off')  # the new run keeps it off; the old dialog cannot put it back
+        self.assertFalse([c for c in self.calls() if c.startswith('sysadminctl -screenLock immediate')])
+
+    def test_lfg_off_closes_an_open_dialog(self):
+        self.write('dialog-hold', '')
+        self.write('lock', 'immediate')
+        self.assertEqual(self.lfg('0.0015'), 0, self.out)
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), 20))
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertTrue(self.wait(lambda: not self.relock_running(), 5))
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_no_idle_reading_does_not_wait_forever(self):
+        self.write('idle', 'none')
+        self.run_to_its_end()
+        self.assertEqual(len(self.pw_dialogs()), 1)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_the_heads_up_comes_again_after_an_extension(self):
+        self.write('lock', 'immediate')
+        with mock.patch.object(lfg, 'WARN_SECS', 4):
+            self.assertEqual(self.lfg('0.002'), 0, self.out)  # ~7 s
+            self.assertTrue(self.wait(lambda: len(self.heads_up()) == 1, 15))
+            self.assertEqual(self.lfg('+0.002'), 0, self.out)  # ~7 s more: out of the window again
+            self.assertTrue(self.wait(lambda: len(self.heads_up()) == 2, 15))
+
+    def test_a_new_run_clears_the_one_asker_guard(self):
+        self.run_to_its_end()
+        self.assertTrue(os.path.isdir(lfg.DEADLINE + '.relock'))
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertFalse(os.path.exists(lfg.DEADLINE + '.relock'))
 
 
 class Review(Sandbox):
@@ -752,6 +924,7 @@ class Helped(Sandbox):
         self.assertEqual(len(self.asked), 1)
         self.assertIn("won't ask for your Mac password again", self.out)
         self.assertTrue(lfg.helped())
+        self.assertEqual([c for c in self.calls() if c.startswith(('touch-id-window', 'sudo-on-the'))], [])
         self.asked = []
 
     def no_more_asking(self):
@@ -765,6 +938,12 @@ class Helped(Sandbox):
         self.wait(lambda: self.read('sleepdisabled').strip() == '0', 3)  # the end step runs just after its loop
         self.assertEqual(self.read('sleepdisabled').strip(), '0')
         self.assertEqual(self.read('lock').strip(), lock)
+
+    def test_askpass_takes_one_line_and_leaves_the_rest(self):
+        """sudo and the helper's install read the same pipe: the second password must still be there."""
+        r = subprocess.run([lfg.SH, '-c', 'a=$("$0" askpass); b=$(cat); echo "$a/$b"', os.path.realpath(lfg.__file__)],
+                           input='first\nsecond\n', capture_output=True, text=True)
+        self.assertEqual(r.stdout, 'first/second\n', r.stderr)
 
     def test_first_start_puts_the_helper_in_then_nothing_asks_again(self):
         self.install()
@@ -862,11 +1041,13 @@ class Helped(Sandbox):
         self.assertEqual(self.lfg('off'), 0, self.out)
         self.assertEqual(self.read('lock').strip(), 'immediate')
 
-    def test_a_natural_end_after_a_password_change_opens_the_old_window(self):
+    def test_a_natural_end_after_a_password_change_asks_in_one_dialog(self):
         self.assertEqual(self.lfg('0.0015'), 0, self.out)
         self.write('macpw', 'newpw')
-        self.assertTrue(self.wait(lambda: [c for c in self.calls() if c.startswith('osascript')], lfg.TICK + 30))
-        self.assertIn('screenLock immediate -password', [c for c in self.calls() if c.startswith('osascript')][0])
+        self.write('dialog', 'newpw\n')
+        self.assertTrue(self.wait(lambda: self.pw_dialogs(), lfg.TICK + 30))
+        self.assertTrue(self.wait(lambda: self.read('lock').strip() == 'immediate', 10))
+        self.assertEqual(len(self.pw_dialogs()), 1)
         self.assertEqual(self.read('sleepdisabled').strip(), '0')  # lid sleep came back regardless
 
     def test_the_password_is_kept_only_in_the_root_only_file(self):
@@ -1125,11 +1306,11 @@ class Trust(unittest.TestCase):
                 self.assertEqual(lfg.helper_install([str(os.getuid())]), 2)
 
     def test_the_loops_are_one_line_and_keep_the_marks_older_lfgs_read(self):
-        for loop in (lfg.HELPER_LOOP, lfg.USER_LOOP_HELPED):
+        for loop in (lfg.HELPER_LOOP, lfg.USER_LOOP):
             self.assertNotIn('\n', loop)
             self.assertNotIn('grep', loop)
         self.assertIn('cap=$5', lfg.HELPER_LOOP)
-        self.assertIn('cap=$5', lfg.USER_LOOP_HELPED)
+        self.assertIn('cap=$5', lfg.USER_LOOP)
 
 
 class TTY(io.StringIO):

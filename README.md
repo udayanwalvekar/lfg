@@ -93,7 +93,9 @@ lfg updates itself, like Claude Code. About once a day, when you use it, it chec
 
 ## What it does
 
-While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. When the time is up, your screen lock comes back the way you had it, then lid sleep, by themselves (if you keep the lock off, it stays off). If you changed your Mac password during the run, a Terminal window asks for the new one to put the lock back.
+While it's on, the Mac doesn't sleep when you close the lid, stays on Wi-Fi, and doesn't lock its screen. Ten minutes before the end, a notification says when it ends and how to add time (`lfg +3`). When the time is up, your screen lock comes back the way you had it, then lid sleep, by themselves (if you keep the lock off, it stays off).
+
+If lfg couldn't put the lock back, because you changed your Mac password during the run or it can't keep the password on this Mac, one dialog asks for your password. It waits until you've stopped typing for 30 seconds. Press Cancel to skip it; a notification then says the lock is still off, and it stays off until you run `lfg off`. Starting or stopping lfg closes a dialog that is still open. The notifications come from macOS as "Script Editor"; if you never allowed those, turn them on in System Settings > Notifications.
 
 - **Anyone who opens the lid gets in without a password while it's on.** Keep the laptop with you, or turn lfg off before you leave it somewhere.
 - Don't put the Mac in a bag while it's on: a closed laptop that stays awake gets hot.
@@ -118,7 +120,7 @@ What it can't protect against: a program that already has admin rights (it could
 |---|---|---|
 | Mac password | Every time you switch it on or off | Once, and again after you change it |
 | Who can switch it on | You, in a terminal | You, or any program running as you (an agent) |
-| At the end | A Terminal window asks for your password to put the screen lock back | The screen lock comes back by itself |
+| At the end | One dialog asks for your password to put the screen lock back | The screen lock comes back by itself |
 | Where your password is | Nowhere | A root-only file on this Mac |
 
 `lfg uninstall` takes the helper and the password away.
