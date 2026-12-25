@@ -326,11 +326,15 @@ def seconds(etime):
     return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def processes():
+def processes(sure=False):
+    """What is running. sure: raise when ps itself failed, instead of an empty list that looks like nothing is."""
     out = []
     # ruid: the real user. A setuid program anyone can start under a made-up name shows user root, but keeps
     # its caller's real uid; lfg's own admin loops (sudo, the helper) have root's.
-    for line in run([PS, '-axww', '-o', 'pid=,ppid=,user=,ruid=,etime=,command=']).stdout.splitlines():
+    r = run([PS, '-axww', '-o', 'pid=,ppid=,user=,ruid=,etime=,command='])
+    if sure and r.returncode:
+        raise OSError('ps failed: exit %d' % r.returncode)
+    for line in r.stdout.splitlines():
         bits = line.split(None, 5)
         if len(bits) == 6 and bits[0].isdigit():
             try:
@@ -539,6 +543,7 @@ CONSOLE = '/dev/console'  # owned by whoever is logged in at the Mac
 HELPER = 'helper'  # "the helper does it": what get_admin() returns instead of a password
 KEEP_NOTE = "Once: lfg keeps it sealed on this Mac and won't ask again."
 WHY = {'password': 'Your Mac password changed since lfg kept it.',
+       'lock': "macOS wouldn't switch the screen lock with the password lfg kept.",
        'session': "Nobody is logged in at the Mac, so the screen lock can't be switched.",
        'wait': 'Too many wrong passwords: try again in 10 minutes.'}
 
@@ -683,9 +688,10 @@ def helper_deadline(uid):
 
 
 def helper_loops(uid):
-    """His runs' admin loops (any lfg's: they all carry this mark)."""
+    """His runs' admin loops (any lfg's: they all carry this mark). Raises when it can't tell: "none" would end a
+    run that is on."""
     mark = ' lfg-root %s ' % helper_deadline(uid)
-    return [p for p in processes()
+    return [p for p in processes(sure=True)
             if p['user'] == ROOT and p['ruid'] == ROOT_UID and p['cmd'].startswith(SH + ' -c ') and mark in p['cmd']]
 
 
@@ -708,11 +714,12 @@ def lock_word(v):
     return v if v in ('off', 'immediate') or (v.isdigit() and len(v) <= 6) else None
 
 
-def put_back(uid):
+def put_back(uid, his=None):
     """The screen lock back as it was, FIRST, then lid sleep. -> (lock as it was?, why not). The run's record goes
     once it is all back, or when only he can help (his password changed: the warnings say so). With nobody
-    logged in (a restart, a logout) it stays, and the helper tries again every minute until he is."""
-    was = lock_word((kept(uid, 'lock-before') or '').strip()) or 'immediate'
+    logged in (a restart, a logout) it stays, and the helper tries again every minute until he is.
+    his: how lfg says the lock was, for a run the helper didn't start (an older lfg's) and has no record of."""
+    was = lock_word((kept(uid, 'lock-before') or '').strip()) or his or 'immediate'
     ok, why = True, ''
     if was != 'off':
         now = his_lock(uid)
@@ -722,7 +729,7 @@ def put_back(uid):
             pw = kept(uid, 'password')
             code = set_his_lock(uid, was, pw) if pw else None
             ok = his_lock(uid) not in ('off', None)
-            why = '' if ok else 'password' if code == WRONG or not pw else 'failed'
+            why = '' if ok else 'password' if code == WRONG or not pw else 'lock'
             hlog(uid, 'screen lock back to %s: %s' % (was, 'ok' if ok else '%s (exit %s)' % (why, code)))
     r = run([PMSET, '-a', 'disablesleep', '0']) if sleep_disabled() else None  # once, not every minute
     if r:
@@ -777,7 +784,7 @@ def helper_on(uid, end, was, kids):
             if mine:
                 mine.kill()
                 mine.wait()
-            return dict(ok=False, why='password' if code == WRONG else 'failed')
+            return dict(ok=False, why='password' if code == WRONG else 'lock')
     r = run([PMSET, '-a', 'disablesleep', '1'])
     hlog(uid, 'on until %s: screen lock off, lid sleep off (exit %d)' % (end, r.returncode))
     if r.returncode:  # never half on: what this ask changed goes back
@@ -790,14 +797,18 @@ def helper_on(uid, end, was, kids):
     return dict(ok=True, why='')
 
 
-def helper_off(uid):
+def helper_off(uid, his):
     """Off now: his admin loops stopped, the screen lock back, then lid sleep."""
-    for p in helper_loops(uid):
+    try:
+        loops = helper_loops(uid)
+    except OSError:  # can't tell: they stop by themselves, the end file says 0
+        loops = []
+    for p in loops:
         try:
             os.kill(p['pid'], signal.SIGTERM)
         except OSError:
             pass
-    ok, why = put_back(uid)
+    ok, why = put_back(uid, his)
     return dict(ok=ok, why=why)
 
 
@@ -860,8 +871,8 @@ def helper_answer(conn, uid, kids, wrong):
     with Held(uid):
         if what == 'on' and len(words) == 3:
             return helper_on(uid, words[1], words[2], kids)
-        if what == 'off' and len(words) == 1:
-            return helper_off(uid)
+        if what == 'off' and len(words) == 2 and lock_word(words[1]):
+            return helper_off(uid, words[1])
         if what == 'keep' and len(words) == 1:
             return helper_keep(uid, rest, wrong)
         if what == 'remove' and len(words) == 1:
@@ -1073,13 +1084,14 @@ def get_admin(why, more=''):
     return pw
 
 
-def renew_password():
-    """The kept password stopped working (he changed his Mac password): ask once, keep the new one.
+def renew_password(why):
+    """The kept password stopped working (he changed his Mac password; not every macOS says so in as many words,
+    then why = 'lock'): ask once, keep the new one.
     -> HELPER, his password (if the helper wouldn't keep it), or None."""
     if not terminal():  # an agent, a chat: say it once, plainly
-        say('!', 'Your Mac password changed since lfg kept it', 'type lfg in Terminal once', style=colour(AMBER))
+        say('!', WHY[why].rstrip('.'), 'type lfg in Terminal once', style=colour(AMBER))
         return None
-    pw = password('Your Mac password changed since lfg kept it', 'Type the new one once; lfg keeps it instead.')
+    pw = password(WHY[why].rstrip('.'), 'Type your Mac password once; lfg keeps it instead.')
     if pw is None:
         return None
     r = ask_helper('keep', secret=pw) or {}
@@ -1221,7 +1233,7 @@ def turn_off(pw):
     stop_relock()
     clear_relock()
     if pw == HELPER:  # it stops the admin loops and puts the lock back, then lid sleep
-        r = ask_helper('off') or dict(why='no answer')
+        r = ask_helper('off ' + (read_lock_before() or 'immediate')) or dict(why='no answer')
         log('off by the helper: %s' % ('done' if r.get('ok') else r.get('why')))
         for p in status()['awake']:  # his keep-awake loops end now, not at their next look (uninstall can follow)
             try:
@@ -1900,8 +1912,8 @@ def act(what, hours, s):
             return 1
         with Busy():
             new = turn_off(via)
-        if via == HELPER and new.get('why') == 'password' and lock_bad(new):
-            via = renew_password()  # lid sleep is back already; the lock needs the new password
+        if via == HELPER and new.get('why') in ('password', 'lock') and lock_bad(new):
+            via = renew_password(new['why'])  # lid sleep is back already; the lock needs the new password
             if via is not None:
                 with Busy():
                     new = turn_off(via)
@@ -1958,8 +1970,8 @@ def switch_on(end, via):
     the new one, and try again."""
     with Busy():
         new = start(end, via)
-    if via == HELPER and new.get('why') == 'password':
-        via = renew_password()
+    if via == HELPER and new.get('why') in ('password', 'lock'):
+        via = renew_password(new['why'])
         if via is None:
             new['why'] = 'said'  # renew_password() said why
         else:

@@ -55,7 +55,7 @@ if [ "$2" = status ]; then
 fi
 IFS= read -r pw
 echo "sysadminctl $*" >> "$D/calls.log"
-[ "$pw" = "$(cat "$D/macpw" 2>/dev/null || echo testpw)" ] || exit 253
+[ "$pw" = "$(cat "$D/macpw" 2>/dev/null || echo testpw)" ] || exit "$(cat "$D/wrong-exit" 2>/dev/null || echo 253)"
 echo "$2" > "$D/lock"
 ''',
     'caffeinate': r'''#!/bin/bash
@@ -91,6 +91,7 @@ printf '    "HIDIdleTime" = %s\n' "$(( $(cat "$D/idle" 2>/dev/null || echo 999) 
     # Real ps, but only the sandbox's own processes.
     'ps': r'''#!/bin/bash
 D="$LFG_TEST_DIR"
+[ -f "$D/ps-fails" ] && exit 1
 /bin/ps "$@" | grep -F "$D/state" | grep -v "grep -F"
 exit 0
 ''',
@@ -1040,6 +1041,37 @@ class Helped(Sandbox):
         self.answers = ['newpw']
         self.assertEqual(self.lfg('off'), 0, self.out)
         self.assertEqual(self.read('lock').strip(), 'immediate')
+
+    def test_a_changed_password_is_asked_even_when_macos_does_not_say_wrong(self):
+        """Another macOS may refuse it with another exit code, or with none: lfg off must still have a way out."""
+        self.write('wrong-exit', '0')
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.write('macpw', 'newpw')
+        self.answers = ['newpw']
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(self.read('lock').strip(), 'immediate')
+        self.no_more_asking()
+        self.assertEqual(self.lfg('1'), 0, self.out)
+
+    def test_turning_off_a_run_from_before_the_helper_puts_his_own_lock_setting_back(self):
+        for lock in ('300', 'off'):
+            self.write('lock', lock)
+            with mock.patch.object(lfg, 'trusted_python', return_value=None):  # as lfg 1.1 started it
+                self.assertEqual(self.lfg('2'), 0, self.out)
+            self.assertEqual(self.read('lock').strip(), 'off')
+            self.assertEqual(self.lfg('off'), 0, self.out)  # now by the helper
+            self.assertEqual(self.read('lock').strip(), lock)
+            self.assertEqual(self.lfg('uninstall'), 0, self.out)
+
+    def test_a_failing_ps_never_ends_a_run(self):
+        self.install()
+        self.write('ps-fails', '')
+        time.sleep(3.5)  # the helper looks every second here
+        self.assertEqual((self.read('sleepdisabled').strip(), self.read('lock').strip()), ('1', 'off'))
+        os.unlink(self.d + '/ps-fails')
+        time.sleep(1.5)
+        self.assertEqual(lfg.status()['kind'], 'on')
+        self.assertEqual((self.read('sleepdisabled').strip(), self.read('lock').strip()), ('1', 'off'))
 
     def test_a_natural_end_after_a_password_change_asks_in_one_dialog(self):
         self.assertEqual(self.lfg('0.0015'), 0, self.out)

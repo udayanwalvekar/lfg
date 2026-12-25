@@ -120,7 +120,7 @@ What it can't protect against: a program that already has admin rights (it could
 |---|---|---|
 | Mac password | Every time you switch it on or off | Once, and again after you change it |
 | Who can switch it on | You, in a terminal | You, or any program running as you (an agent) |
-| At the end | One dialog asks for your password to put the screen lock back | The screen lock comes back by itself |
+| At the end | A Terminal window asks for your password to put the screen lock back | The screen lock comes back by itself |
 | Where your password is | Nowhere | A root-only file on this Mac |
 
 `lfg uninstall` takes the helper and the password away.
