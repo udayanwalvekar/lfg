@@ -17,8 +17,14 @@ STUBS = {
     'sudo': r'''#!/bin/bash
 D="$LFG_TEST_DIR"
 if [ "$1" = "-u" ]; then echo "sudo-u $2 $3 $4 $5" >> "$D/calls.log"; shift 2; exec "$@"; fi  # root -> him: no password
-IFS= read -r pw || pw=""
-if [ "$1" != "-S" ] || [ "$2" != "-p" ]; then echo "BADARGS $*" >> "$D/calls.log"; exit 2; fi
+# Like a Mac with Touch ID on for sudo: every -S shows a Touch ID window, -A asks the askpass program instead.
+case "$1 $2" in
+  "-S -p") echo "touch-id-window $*" >> "$D/calls.log"; IFS= read -r pw || pw="";;
+  "-A -p") pw="$("$SUDO_ASKPASS" "$3")"
+    # In lfg's own session the real one writes on the terminal, past lfg.
+    [ "$(/bin/ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || echo "sudo-on-the-terminal $*" >> "$D/calls.log";;
+  *) echo "BADARGS $*" >> "$D/calls.log"; exit 2;;
+esac
 shift 3
 if [ "$pw" != "$(cat "$D/macpw" 2>/dev/null || echo testpw)" ]; then echo "sudo-refused $*" >> "$D/calls.log"; exit 1; fi
 echo "sudo $*" >> "$D/calls.log"
@@ -641,6 +647,15 @@ class Review(Sandbox):
 
 
 class Password(Sandbox):
+    def test_one_password_and_no_touch_id_window(self):
+        """Udayan, 26 Dec 2026: "I want one passcode and enter and that's it." (a start showed three windows)"""
+        self.assertEqual(self.lfg('2'), 0, self.out)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.lfg('off'), 0, self.out)
+        self.assertEqual(len(self.asked), 2)
+        self.assertTrue([c for c in self.calls() if c.startswith('sudo ')])
+        self.assertEqual([c for c in self.calls() if c.startswith(('touch-id-window', 'sudo-on-the'))], [])
+
     def nothing_changed(self):
         changed = [c for c in self.calls() if not c.startswith(('sudo -k', 'sudo-refused'))]
         self.assertEqual(changed, [])

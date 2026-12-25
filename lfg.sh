@@ -92,6 +92,7 @@ LOCK_BEFORE = os.path.join(STATE, 'lock-before')  # the screen lock as it was be
 LOG = os.path.join(STATE, 'log')
 SUDO, PMSET, SYSADMINCTL, ID = '/usr/bin/sudo', '/usr/bin/pmset', '/usr/sbin/sysadminctl', '/usr/bin/id'
 CAFFEINATE, OSASCRIPT, PS, SH = '/usr/bin/caffeinate', '/usr/bin/osascript', '/bin/ps', '/bin/sh'
+CAT = '/bin/cat'
 CURL, NOTHING = '/usr/bin/curl', '/usr/bin/true'
 ROOT = 'root'  # the user the admin loop runs as
 TICK = 20  # seconds between the loops' looks at the end time
@@ -266,9 +267,19 @@ def run(args, pw=None, **kw):
     """Run a program; the password, if any, goes in on stdin only (never on a command line)."""
     try:
         return subprocess.run(args, input=(pw + '\n') if pw is not None else None, text=True,
-                              capture_output=True, timeout=kw.pop('timeout', 30), **kw)
+                              **dict(dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30), **kw))
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(args, 99, '', str(e))
+
+
+def sudo(args, pw, **kw):
+    """sudo with the password he already typed: no question, and no Touch ID window either. Where Touch ID is
+    on for sudo, macOS shows its window for every single sudo, password on stdin (-S) or not; since macOS 26 it
+    stays away when sudo has a program to ask (-A). Here that is `cat -` ('-' being the prompt sudo hands it),
+    which passes on the password waiting on stdin. In a session of its own: with -A, sudo would otherwise write
+    its own lines ("Sorry, try again.") straight on the terminal."""
+    return run([SUDO, '-A', '-p', '-'] + args, pw, env=dict(os.environ, SUDO_ASKPASS=CAT),
+               start_new_session=True, **kw)
 
 
 def seconds(etime):
@@ -453,7 +464,7 @@ def password(why, more=''):
         aside(text)
     for left in range(TRIES, 0, -1):
         pw = ask('     Mac password: ')
-        if run([SUDO, '-S', '-p', '', '-k', '-v'], pw).returncode == 0:
+        if sudo(['-k', '-v'], pw).returncode == 0:
             # -k first: the check really checks this password, not a sudo still remembered from earlier
             log('password ok')
             return pw
@@ -1146,14 +1157,13 @@ def start(end, pw):
             new['why'] = r.get('why')
             return new
     elif not s['admin']:
-        subprocess.run([SUDO, '-S', '-p', '', '-b', SH, '-c', ROOT_LOOP, 'lfg-root', DEADLINE, str(TICK), str(end),
-                        PMSET, str(MAX_HOURS * 3600)], input=pw + '\n', text=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, start_new_session=True, timeout=30)
+        sudo(['-b', SH, '-c', ROOT_LOOP, 'lfg-root', DEADLINE, str(TICK), str(end), PMSET, str(MAX_HOURS * 3600)],
+             pw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not wait_for(lambda x: x['admin'])['admin']:
             log('admin loop did not start: nothing else changed')
             return status()
     if pw != HELPER:
-        r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '1'], pw)
+        r = sudo([PMSET, '-a', 'disablesleep', '1'], pw)
         log('lid sleep off: exit %d' % r.returncode)
     if not s['awake']:
         subprocess.Popen([SH, '-c', USER_LOOP_HELPED if pw == HELPER else USER_LOOP, 'lfg-user', DEADLINE, str(TICK),
@@ -1183,7 +1193,7 @@ def turn_off(pw):
         new = wait_for(lambda x: not x['awake'], 3)
         new['why'] = r.get('why')
         return new
-    r = run([SUDO, '-S', '-p', '', PMSET, '-a', 'disablesleep', '0'], pw)
+    r = sudo([PMSET, '-a', 'disablesleep', '0'], pw)
     log('off: lid sleep back on, exit %d' % r.returncode)
     was = read_lock_before() or 'immediate'  # no record: on is the safe side
     if was != 'off':
